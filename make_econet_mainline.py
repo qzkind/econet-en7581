@@ -42,6 +42,14 @@ dts_text = norm((OLD / "econet-en7581-ponwrt-dts.patch").read_text(encoding="utf
 dts_lines = [l[1:] for l in dts_text.splitlines() if l.startswith("+") and not l.startswith("+++")]
 dts_body = "\n".join(dts_lines) + "\n"
 
+# BOB calibration really lives at factory volume offset 0x1c0400, not 0x2000.
+dts_body = dts_body.replace(
+    "pon_calibration: calibration@2000 {",
+    "pon_calibration: calibration@1c0400 {")
+dts_body = dts_body.replace(
+    "reg = <0x00002000 0x00000200>;",
+    "reg = <0x001c0400 0x00000200>;")
+
 mk_path = "target/linux/airoha/image/an7581.mk"
 mk_old = norm((PONWRT / mk_path).read_text(encoding="utf-8"))
 anchor = "TARGET_DEVICES += h3c_hm2004-du\n"
@@ -65,12 +73,19 @@ device_block = """define Device/econet_en7581
   IMAGE/sysupgrade.itb := append-kernel | \\
 \tfit gzip $$(KDIR)/image-$$(DEVICE_DTS).dtb external-static-with-rootfs | \\
 \tappend-metadata
-  # Minimal network-only: PON + ETH + WiFi, no USB/storage/LED-expander.
+  # Full build: PON + ETH + WiFi + LuCI(zh-cn) + USB storage.
   DEVICE_PACKAGES := kmod-gpio-button-hotplug kmod-leds-gpio \\
 \tkmod-phy-airoha-en8811h kmod-airoha-en7572 kmod-airoha-xpon \\
-\tairoha-ponctl airoha-pond \\
+\tairoha-ponctl airoha-pond luci-app-pon \\
 \tkmod-mt7915e kmod-mt7916-firmware wpad-openssl \\
-\tfitblk nand-utils ubi-utils
+\tfitblk nand-utils ubi-utils \\
+\tluci luci-ssl luci-compat \\
+\tluci-i18n-base-zh-cn luci-i18n-firewall-zh-cn \\
+\tluci-app-firewall luci-app-opkg \\
+\tkmod-usb-core kmod-usb-xhci-mtk kmod-usb3 \\
+\tkmod-usb-storage kmod-usb-storage-uas usbutils \\
+\tblock-mount kmod-fs-ext4 kmod-fs-vfat kmod-fs-exfat \\
+\tkmod-nls-utf8
 endef
 TARGET_DEVICES += econet_en7581
 
@@ -374,8 +389,15 @@ jobs:
       - name: Install feeds
         working-directory: ponwrt
         run: |
+          sed -i 's#src-git pon_drivers https://github.com/pbs05/openwrt-pon-drivers.git#src-git pon_drivers https://github.com/pbs05/openwrt-pon-drivers.git^bea1486fc63c4ad4c381fb179848b64b1a64e04b#' feeds.conf.default
+          sed -i 's#src-git pon_userspace https://github.com/pbs05/openwrt-pon-userspace.git#src-git pon_userspace https://github.com/pbs05/openwrt-pon-userspace.git^c5c145a5dd551d78ae6384627b3257d3809ffdff#' feeds.conf.default
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+
+      - name: Patch EN7572 A0 calibration fallback
+        working-directory: ponwrt
+        run: |
+          git -C feeds/pon_drivers apply --verbose ../econet/patches/0002-airoha-en7572-a0-calibration-fallback.patch
 
       - name: Download sources
         working-directory: ponwrt

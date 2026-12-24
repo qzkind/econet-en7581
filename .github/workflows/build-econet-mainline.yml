@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: pbs05/ponwrt
-          ref: c2dec6dfb81255ba739eec13f186573318316fb8
+          ref: c2dec6dfb8
           path: ponwrt
 
       - uses: actions/checkout@v6
@@ -81,8 +81,15 @@ jobs:
       - name: Install feeds
         working-directory: ponwrt
         run: |
+          sed -i 's#src-git pon_drivers https://github.com/pbs05/openwrt-pon-drivers.git#src-git pon_drivers https://github.com/pbs05/openwrt-pon-drivers.git^bea1486fc63c4ad4c381fb179848b64b1a64e04b#' feeds.conf.default
+          sed -i 's#src-git pon_userspace https://github.com/pbs05/openwrt-pon-userspace.git#src-git pon_userspace https://github.com/pbs05/openwrt-pon-userspace.git^c5c145a5dd551d78ae6384627b3257d3809ffdff#' feeds.conf.default
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+
+      - name: Patch EN7572 A0 calibration fallback
+        working-directory: ponwrt
+        run: |
+          git -C feeds/pon_drivers apply --verbose ../econet/patches/0002-airoha-en7572-a0-calibration-fallback.patch
 
       - name: Download sources
         working-directory: ponwrt

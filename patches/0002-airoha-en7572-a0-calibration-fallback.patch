@@ -1,0 +1,70 @@
+From: ECONET EN7581 port <local>
+Subject: [PATCH] airoha-en7572: clone A2 calibration into erased A0
+
+10G-EPON (epon-10g-1g / epon-10g-10g) uses the A0 BOB profile, but ECONET
+factory images only program A2, leaving A0 erased. prepare() then commits
+all-ones IMOD/IAV codes that leave the TX laser dark and block 10G-EPON
+registration. Clone the whole A2 calibration block into A0; the two
+profiles share the same 1270/1577 nm BOSA, so the codes are interchangeable.
+
+Signed-off-by: ECONET EN7581 port <local>
+---
+diff --git a/airoha-pon-frontends/src/airoha-en7572.c b/airoha-pon-frontends/src/airoha-en7572.c
+index db5f125..9a49518 100644
+--- a/airoha-pon-frontends/src/airoha-en7572.c
++++ b/airoha-pon-frontends/src/airoha-en7572.c
+@@ -180,17 +180,22 @@ static void en7572_apply_tx_ddmi_fallback(struct device *dev, struct en7572 *en)
+ {
+ 	u8 *a0 = en->bob + EN7572_BOB_A0_BASE;
+ 	const u8 *a2 = en->bob + EN7572_BOB_A2_BASE;
+-	u32 a0_tssi = get_unaligned_le32(a0 + EN7572_BOB_TSSI_CAL_1);
+-	u32 a2_tssi = get_unaligned_le32(a2 + EN7572_BOB_TSSI_CAL_1);
++	unsigned int span = EN7572_BOB_CAL_LAST - EN7572_BOB_CAL_FIRST + 1;
+ 
+-	/* Keep both wavelength profiles on the same TX DDMI code when A0 is empty. */
+-	if (a0_tssi != U32_MAX)
++	/*
++	 * XE/XES (A0) and XG/XGS (A2) share the same 1270/1577 nm BOSA, so their
++	 * TX/RX calibration codes are interchangeable. ECONET factory images only
++	 * program the A2 block, leaving A0 erased; prepare() would then commit
++	 * all-ones IMOD/IAV codes that leave the TX laser dark and block 10G-EPON
++	 * registration. Clone the whole A2 calibration block into A0 so the
++	 * epon-10g-1g / epon-10g-10g modes get valid codes.
++	 */
++	if (en7572_bob_table_valid(a0) || !en7572_bob_table_valid(a2))
+ 		return;
+ 
+-	memcpy(a0 + EN7572_BOB_TSSI_CAL_1, a2 + EN7572_BOB_TSSI_CAL_1,
+-	       sizeof(a0_tssi));
+-	dev_warn(dev, "BOB A0 TX DDMI is erased; copied 4 bytes from A2%s\n",
+-	         a2_tssi == U32_MAX ? " (A2 source is also erased)" : "");
++	memcpy(a0 + EN7572_BOB_CAL_FIRST, a2 + EN7572_BOB_CAL_FIRST, span);
++	dev_warn(dev, "BOB A0 calibration is erased; cloned %u bytes from A2\n",
++	         span);
+ }
+ 
+ /* EN7572 reads use a big-endian 16-bit subaddress and repeated start. */
+@@ -428,9 +433,13 @@ static int en7572_load_bob(struct device *dev, struct en7572 *en)
+ 	loaded = true;
+ 
+ validate:
+-	en->bob_a0_valid = en7572_bob_table_valid(en->bob);
+ 	en->bob_a2_valid = en7572_bob_table_valid(en->bob + EN7572_BOB_A2_BASE);
+ 
++	/* Clone the A2 calibration into A0 when A0 is erased (see helper). */
++	en7572_apply_tx_ddmi_fallback(dev, en);
++
++	en->bob_a0_valid = en7572_bob_table_valid(en->bob);
++
+ 	if (!en->bob_a0_valid)
+ 		dev_warn(
+ 			dev,
+@@ -440,8 +449,6 @@ validate:
+ 			dev,
+ 			"BOB A2 calibration area is empty; XG/XGS will use erased/default register codes\n");
+ 
+-	en7572_apply_tx_ddmi_fallback(dev, en);
+-
+ 	dev_info(dev, "BOB %s: A0=%s A2=%s\n",
+ 	         loaded ? "loaded from NVMEM" : "using erased fallback",
+ 	         en->bob_a0_valid ? "valid" : "empty",

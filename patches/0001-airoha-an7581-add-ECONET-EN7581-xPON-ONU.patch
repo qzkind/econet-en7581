@@ -248,8 +248,8 @@ new file mode 100644
 +							reg = <0x00000060 0x0000000c>;
 +						};
 +
-+						pon_calibration: calibration@2000 {
-+							reg = <0x00002000 0x00000200>;
++						pon_calibration: calibration@1c0400 {
++							reg = <0x001c0400 0x00000200>;
 +						};
 +
 +						wifi_eeprom: eeprom@1000 {
@@ -549,7 +549,7 @@ diff --git a/target/linux/airoha/image/an7581.mk b/target/linux/airoha/image/an7
 +++ b/target/linux/airoha/image/an7581.mk
 --- a/target/linux/airoha/image/an7581.mk
 +++ b/target/linux/airoha/image/an7581.mk
-@@ -389,6 +389,33 @@
+@@ -389,6 +389,40 @@
  	 fitblk nand-utils ubi-utils $(AIROHA_USB_STORAGE_PACKAGES)
  endef
  TARGET_DEVICES += h3c_hm2004-du
@@ -571,12 +571,19 @@ diff --git a/target/linux/airoha/image/an7581.mk b/target/linux/airoha/image/an7
 +  IMAGE/sysupgrade.itb := append-kernel | \
 +	fit gzip $$(KDIR)/image-$$(DEVICE_DTS).dtb external-static-with-rootfs | \
 +	append-metadata
-+  # Minimal network-only: PON + ETH + WiFi, no USB/storage/LED-expander.
++  # Full build: PON + ETH + WiFi + LuCI(zh-cn) + USB storage.
 +  DEVICE_PACKAGES := kmod-gpio-button-hotplug kmod-leds-gpio \
 +	kmod-phy-airoha-en8811h kmod-airoha-en7572 kmod-airoha-xpon \
-+	airoha-ponctl airoha-pond \
++	airoha-ponctl airoha-pond luci-app-pon \
 +	kmod-mt7915e kmod-mt7916-firmware wpad-openssl \
-+	fitblk nand-utils ubi-utils
++	fitblk nand-utils ubi-utils \
++	luci luci-ssl luci-compat \
++	luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn \
++	luci-app-firewall luci-app-opkg \
++	kmod-usb-core kmod-usb-xhci-mtk kmod-usb3 \
++	kmod-usb-storage kmod-usb-storage-uas usbutils \
++	block-mount kmod-fs-ext4 kmod-fs-vfat kmod-fs-exfat \
++	kmod-nls-utf8
 +endef
 +TARGET_DEVICES += econet_en7581
 +
