@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: pbs05/ponwrt
-          ref: c2dec6dfb8
+          ref: c2dec6dfb81255ba739eec13f186573318316fb8
           path: ponwrt
 
       - uses: actions/checkout@v6
