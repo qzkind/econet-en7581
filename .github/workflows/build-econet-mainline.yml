@@ -91,6 +91,11 @@ jobs:
         run: |
           git -C feeds/pon_drivers apply --verbose ../../../econet/patches/0002-airoha-en7572-a0-calibration-fallback.patch
 
+      - name: Patch airoha-pon-daemons (Rust toolchain port)
+        working-directory: ponwrt
+        run: |
+          git -C feeds/pon_userspace apply --verbose ../../../econet/patches/0003-airoha-pon-daemons-rust-toolchain-port.patch
+
       - name: Download sources
         working-directory: ponwrt
         run: make download -j"$(nproc)"

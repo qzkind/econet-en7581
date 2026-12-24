@@ -305,6 +305,16 @@ out_lines.append("CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_econet_en7581=y")
 out_lines.append('CONFIG_TARGET_DEVICE_PACKAGES_airoha_an7581_DEVICE_econet_en7581=""')
 econet_cfg = "\n".join(out_lines) + "\n"
 
+# airoha-pond (airoha-pon-daemons) is a Rust crate; the current ponwrt core
+# ships the native Rust toolchain (tools/rust + package/libs/libstd-rust), but
+# the packages feed no longer provides rust/host, so enable the prebuilt
+# toolchain here. Patch 0003 ports the package Makefile to include/rust-package.mk.
+econet_cfg = econet_cfg.replace(
+    "# CONFIG_EXPERIMENTAL is not set",
+    "CONFIG_EXPERIMENTAL=y\nCONFIG_RUST_TOOLCHAIN_PREBUILT=y",
+    1,
+)
+
 # ---------------- workflow ----------------
 workflow = """name: Build ECONET EN7581 (PonWrt mainline)
 run-name: ECONET EN7581 cloud build ${{ github.run_number }}
@@ -398,6 +408,11 @@ jobs:
         working-directory: ponwrt
         run: |
           git -C feeds/pon_drivers apply --verbose ../../../econet/patches/0002-airoha-en7572-a0-calibration-fallback.patch
+
+      - name: Patch airoha-pon-daemons (Rust toolchain port)
+        working-directory: ponwrt
+        run: |
+          git -C feeds/pon_userspace apply --verbose ../../../econet/patches/0003-airoha-pon-daemons-rust-toolchain-port.patch
 
       - name: Download sources
         working-directory: ponwrt
