@@ -89,7 +89,7 @@ jobs:
       - name: Patch EN7572 A0 calibration fallback
         working-directory: ponwrt
         run: |
-          git -C feeds/pon_drivers apply --verbose ../econet/patches/0002-airoha-en7572-a0-calibration-fallback.patch
+          git -C feeds/pon_drivers apply --verbose ../../../econet/patches/0002-airoha-en7572-a0-calibration-fallback.patch
 
       - name: Download sources
         working-directory: ponwrt
