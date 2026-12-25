@@ -2278,7 +2278,7 @@ index 0000000..91d0cb2
 +	handleReset: null
 +});
 diff --git a/luci-app-pon/root/usr/libexec/econet-overview b/luci-app-pon/root/usr/libexec/econet-overview
-new file mode 100644
+new file mode 100755
 index 0000000..81d94ab
 --- /dev/null
 +++ b/luci-app-pon/root/usr/libexec/econet-overview
@@ -2457,7 +2457,7 @@ index 0000000..81d94ab
 +	"$(j "$MESHENABLED")" "$(j "$MESHBACKHAUL")" "$(j "$MESHNODES")" "$(j "$MESHSLAVES")" \
 +	"$(j "$VOICEENABLED")" "$(j "$VOICESUPPORTED")" "$(j "$VOICELINES")"
 diff --git a/luci-app-pon/root/usr/libexec/econet-pon-detail b/luci-app-pon/root/usr/libexec/econet-pon-detail
-new file mode 100644
+new file mode 100755
 index 0000000..61872c7
 --- /dev/null
 +++ b/luci-app-pon/root/usr/libexec/econet-pon-detail
@@ -2495,7 +2495,7 @@ index 0000000..61872c7
 +	"$(j "$WANIP")" "$(j "$WANUP")" "$(j "$RX")" "$(j "$TX")" \
 +	"$(j "$DPCFG")" "$(j "$DPCNT")" "$(j "$DPPEND")"
 diff --git a/luci-app-pon/root/usr/libexec/econet-wan-apply b/luci-app-pon/root/usr/libexec/econet-wan-apply
-new file mode 100644
+new file mode 100755
 index 0000000..b0c93ec
 --- /dev/null
 +++ b/luci-app-pon/root/usr/libexec/econet-wan-apply
@@ -2544,7 +2544,7 @@ index 0000000..b0c93ec
 +/etc/init.d/firewall reload
 +exit 0
 diff --git a/luci-app-pon/root/usr/libexec/econet-wan-list b/luci-app-pon/root/usr/libexec/econet-wan-list
-new file mode 100644
+new file mode 100755
 index 0000000..99a8b54
 --- /dev/null
 +++ b/luci-app-pon/root/usr/libexec/econet-wan-list
