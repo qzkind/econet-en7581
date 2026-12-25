@@ -6,13 +6,14 @@ Signed-off-by: ECONET EN7581 port <local>
 diff --git a/airoha-pon-daemons/Makefile b/airoha-pon-daemons/Makefile
 --- a/airoha-pon-daemons/Makefile
 +++ b/airoha-pon-daemons/Makefile
-@@ -9,18 +9,18 @@
+@@ -9,18 +9,19 @@
  
  PKG_LICENSE:=GPL-2.0-only
  PKG_LICENSE_FILES:=LICENSE
 -PKG_BUILD_DEPENDS:=rust/host
  PKG_BUILD_PARALLEL:=1
-+PKG_SKIP_DOWNLOAD:=1
++# No vendor tarball: make cargo fetch aes/cmac online instead of --offline.
++USE_SOURCE_DIR:=1
  
  include $(INCLUDE_DIR)/package.mk
 -include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk

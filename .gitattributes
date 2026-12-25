@@ -1,0 +1,2 @@
+*.patch text eol=lf
+*.rej text eol=lf
