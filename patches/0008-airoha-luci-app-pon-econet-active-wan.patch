@@ -1,0 +1,54 @@
+From: ECONET EN7581 port <local>
+Subject: [PATCH] luci-app-pon: show the actually active WAN on the overview
+
+The overview page read only network.wan and fell back to pon0, so with a
+dual-WAN setup (PON primary + copper backup) it kept showing PON even when
+traffic actually egresses through the copper WAN. Resolve the active
+interface by matching the default route's l3_device against ifstatus output,
+and fall back to the first configured WAN when no route matches.
+
+Signed-off-by: ECONET EN7581 port <local>
+
+diff --git a/luci-app-pon/root/usr/libexec/econet-overview b/luci-app-pon/root/usr/libexec/econet-overview
+index 81d94ab..fca5fb8 100644
+--- a/luci-app-pon/root/usr/libexec/econet-overview
++++ b/luci-app-pon/root/usr/libexec/econet-overview
+@@ -6,13 +6,34 @@ j() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+ 
+ BR=$(uci show network 2>/dev/null | grep -E '^network\.@device\[[0-9]+\]\.type=.bridge.' | cut -d. -f1-2 | head -1)
+ BRPORTS=$(uci -q get "$BR.ports" 2>/dev/null)
+-WANDEV=$(uci -q get network.wan.device 2>/dev/null)
+-[ -n "$WANDEV" ] || WANDEV=$(uci -q get network.wan.ifname 2>/dev/null)
++# 实际在用 WAN：按默认路由出口(l3_device)反查接口，主备双 WAN 时显示真正在用的那条
++ACTIVE_DEV=$(ip route show default 2>/dev/null | head -1 | sed -n 's/.*dev \([^ ]*\).*/\1/p')
++WANIF=''
++WANDEV=''
++WANFIRST=''
++for _ifn in wan wan2 wan3 wan_pon; do
++	_st=$(ifstatus "$_ifn" 2>/dev/null)
++	[ -n "$_st" ] || continue
++	_l3=$(printf '%s' "$_st" | jsonfilter -e '@.l3_device' 2>/dev/null)
++	if [ -n "$ACTIVE_DEV" ] && [ "$_l3" = "$ACTIVE_DEV" ]; then
++		WANIF=$_ifn
++		break
++	fi
++	[ -n "$WANFIRST" ] || WANFIRST=$_ifn
++done
++if [ -z "$WANIF" ]; then
++	# 无默认路由匹配时，取第一个已配置的 WAN
++	WANIF=$WANFIRST
++fi
++if [ -n "$WANIF" ]; then
++	WANDEV=$(uci -q get network.$WANIF.device 2>/dev/null)
++	[ -n "$WANDEV" ] || WANDEV=$(uci -q get network.$WANIF.ifname 2>/dev/null)
++fi
+ [ -n "$WANDEV" ] || WANDEV=pon0
+ WANPHY="${WANDEV%%.*}"
+-WANPROTO=$(uci -q get network.wan.proto 2>/dev/null)
++WANPROTO=$(uci -q get network.$WANIF.proto 2>/dev/null)
+ 
+-IFSTATUS=$(ifstatus wan 2>/dev/null)
++IFSTATUS=$(ifstatus "$WANIF" 2>/dev/null)
+ WANUP=$(printf '%s' "$IFSTATUS" | grep -o '"up": *[a-z]*' | head -1 | awk '{print $2}')
+ WANIP=$(printf '%s' "$IFSTATUS" | grep -o '"address": *"[^"]*"' | head -1 | cut -d'"' -f4)
+ WANGW=$(printf '%s' "$IFSTATUS" | grep -o '"nexthop": *"[^"]*"' | head -1 | cut -d'"' -f4)

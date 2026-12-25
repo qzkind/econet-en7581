@@ -81,6 +81,8 @@ device_block = """define Device/econet_en7581
 \tfitblk nand-utils ubi-utils \\
 \tluci luci-ssl luci-compat \\
 \tluci-i18n-base-zh-cn luci-i18n-firewall-zh-cn \\
+\tluci-i18n-status-zh-cn luci-i18n-network-zh-cn \\
+\tluci-i18n-system-zh-cn luci-i18n-opkg-zh-cn \\
 \tluci-app-firewall luci-app-opkg \\
 \tkmod-usb-core kmod-usb-xhci-mtk kmod-usb3 \\
 \tkmod-usb-storage kmod-usb-storage-uas usbutils \\
@@ -464,6 +466,11 @@ jobs:
         working-directory: ponwrt
         run: |
           git -C feeds/pon_userspace apply --verbose ../../../econet/patches/0007-airoha-luci-app-pon-econet-fttr-daemons.patch
+
+      - name: Patch luci-app-pon (show active WAN on overview)
+        working-directory: ponwrt
+        run: |
+          git -C feeds/pon_userspace apply --verbose ../../../econet/patches/0008-airoha-luci-app-pon-econet-active-wan.patch
 
       - name: Download sources
         working-directory: ponwrt
