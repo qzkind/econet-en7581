@@ -1,4 +1,4 @@
-name: Build ECONET EN7581 (PonWrt mainline)
+name: Build ECONET EN7581 (LuminaWrt firmware)
 run-name: ECONET EN7581 cloud build ${{ github.run_number }}
 
 on:
@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   openwrt:
-    name: Build PonWrt ECONET EN7581 firmware
+    name: Build LuminaWrt ECONET EN7581 firmware
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -56,6 +56,12 @@ jobs:
           git apply --verbose ../econet/patches/0001-airoha-an7581-add-ECONET-EN7581-xPON-ONU.patch
           test -f target/linux/airoha/dts/an7581-econet-en7581.dts
           grep -q 'TARGET_DEVICES += econet_en7581' target/linux/airoha/image/an7581.mk
+
+      - name: Rebrand distribution (LuminaWrt)
+        working-directory: ponwrt
+        run: |
+          git apply --verbose ../econet/patches/0005-airoha-rebrand-PonWrt-to-LuminaWrt.patch
+          grep -q 'LuminaWrt' include/version.mk
 
       - name: Configure (ECONET only)
         working-directory: ponwrt
@@ -101,6 +107,11 @@ jobs:
         run: |
           git -C feeds/pon_userspace apply --verbose ../../../econet/patches/0004-airoha-ponctl-rust-toolchain-port.patch
 
+      - name: Patch luci-app-pon (ECONET customization)
+        working-directory: ponwrt
+        run: |
+          git -C feeds/pon_userspace apply --verbose ../../../econet/patches/0006-airoha-luci-app-pon-econet-customization.patch
+
       - name: Download sources
         working-directory: ponwrt
         run: make download -j"$(nproc)"
@@ -122,7 +133,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: econet-en7581-ponwrt
+          name: econet-en7581-luminalwrt
           path: out/*
           if-no-files-found: error
           retention-days: 14

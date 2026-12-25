@@ -1,0 +1,2750 @@
+From: ECONET EN7581 port <local>
+Subject: [PATCH] luci-app-pon: ECONET EN7581 customization (overview/PON/WAN/LAN/FTTR)
+
+Add ECONET EN7581 custom LuCI views and backend helpers on top of the
+upstream luci-app-pon package:/n  - status overview cards (system/memory/storage/PON/FTTR)
+  - PON status detail (VLAN, business flow, OLT, counters)
+  - WAN multi-interface status & configuration, LAN view
+  - econet-overview / econet-pon-detail / econet-wan-list / econet-wan-apply helpers
+  - extend rpcd ACL for the new helpers
+
+Signed-off-by: ECONET EN7581 port <local>
+
+diff --git a/luci-app-pon/htdocs/luci-static/resources/view/network/lan.js b/luci-app-pon/htdocs/luci-static/resources/view/network/lan.js
+new file mode 100644
+index 0000000..3bcc624
+--- /dev/null
++++ b/luci-app-pon/htdocs/luci-static/resources/view/network/lan.js
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: Apache-2.0
++// ECONET EN7581 LAN 配置页：状态卡片 + LAN 接口 + DHCP 服务
++
++'use strict';
++'require fs';
++'require form';
++'require ui';
++'require view';
++
++var GREEN = '#27ae60', GREY = '#95a5a6';
++
++function txt(s) { return (s == null || s === '' || s === 'n/a' || s === 'none') ? '—' : s; }
++
++function row(label, value, color) {
++	return E('div', { 'style': 'display:flex;justify-content:space-between;align-items:baseline;padding:5px 0' }, [
++		E('span', { 'style': 'color:#888;font-size:13px' }, [ label ]),
++		E('span', { 'style': 'font-size:13px;text-align:right;' + (color ? 'color:' + color + ';font-weight:600' : '') }, [ value ])
++	]);
++}
++
++function statusCard(status) {
++	var lan = (status && status.lan) || {};
++	var hasDhcp = lan.dhcp_start != null && lan.dhcp_start !== '';
++	var dhcpRange = hasDhcp
++		? (txt(lan.dhcp_start) + ' ~ ' + txt(lan.dhcp_limit) + ' · 租约 ' + txt(lan.dhcp_lease))
++		: '—';
++	var rows = [
++		row('管理地址', txt(lan.ip) + (lan.netmask ? '/' + txt(lan.netmask) : ''), GREEN),
++		row('DHCP 地址池', dhcpRange),
++		row('在线客户端', txt(lan.leases) + ' 台'),
++		row('桥内端口', txt(lan.ports))
++	];
++
++	return E('div', { 'class': 'cbi-section' }, [
++		E('h3', {}, 'LAN 状态'),
++		E('div', {
++			'style': 'background:rgba(127,127,127,0.06);border:1px solid rgba(127,127,127,0.18);'
++				+ 'border-radius:12px;padding:10px 16px;margin-bottom:8px'
++		}, rows)
++	]);
++}
++
++return view.extend({
++	load: function() {
++		return L.resolveDefault(fs.exec_direct('/usr/libexec/econet-overview'), null)
++			.then(function(out) {
++				try { return JSON.parse(out); } catch (e) { return null; }
++			});
++	},
++
++	render: function(status) {
++		var m1, m2, s, o;
++
++		m1 = new form.Map('network', 'LAN 配置',
++			'配置内网（LAN）管理地址。修改地址后需用新地址重新登录。');
++		m1.readonly = !L.hasViewPermission();
++
++		s = m1.section(form.NamedSection, 'lan', 'interface', 'LAN 接口');
++		s.addremove = false;
++
++		o = s.option(form.Value, 'ipaddr', 'IP 地址');
++		o.datatype = 'cidr4';
++		o.description = '格式：IP地址/掩码，例如 192.168.1.1/24。';
++
++		m2 = new form.Map('dhcp', 'DHCP 服务',
++			'为局域网设备自动分配 IP 地址。');
++		m2.readonly = !L.hasViewPermission();
++
++		s = m2.section(form.NamedSection, 'lan', 'dhcp', 'DHCP 配置');
++		s.addremove = false;
++
++		o = s.option(form.Value, 'start', '起始地址');
++		o.datatype = 'uinteger';
++		o.placeholder = '100';
++
++		o = s.option(form.Value, 'limit', '地址数量');
++		o.datatype = 'uinteger';
++		o.placeholder = '150';
++
++		o = s.option(form.Value, 'leasetime', '租约时间');
++		o.placeholder = '12h';
++
++		o = s.option(form.Flag, 'ignore', '禁用 DHCP 分配');
++		o.rmempty = false;
++
++		return Promise.all([ m1.render(), m2.render() ]).then(function(nodes) {
++			return E([], [ statusCard(status), nodes[0], nodes[1] ]);
++		});
++	}
++});
+diff --git a/luci-app-pon/htdocs/luci-static/resources/view/network/wan.js b/luci-app-pon/htdocs/luci-static/resources/view/network/wan.js
+new file mode 100644
+index 0000000..ab8b45c
+--- /dev/null
++++ b/luci-app-pon/htdocs/luci-static/resources/view/network/wan.js
+@@ -0,0 +1,206 @@
++// SPDX-License-Identifier: Apache-2.0
++// ECONET EN7581 多 WAN 配置页：状态卡片 + 多 WAN 接口表单
++
++'use strict';
++'require fs';
++'require form';
++'require ui';
++'require uci';
++'require view';
++
++var GREEN = '#27ae60', RED = '#e74c3c', GREY = '#95a5a6';
++
++function txt(s) { return (s == null || s === '' || s === 'n/a' || s === 'none') ? '—' : s; }
++
++function protoLabel(p) {
++	switch (p) {
++	case 'pppoe': return 'PPPoE 拨号';
++	case 'dhcp': return 'DHCP 自动获取';
++	case 'static': return '静态 IP';
++	case 'none': return '已禁用';
++	default: return txt(p);
++	}
++}
++
++function humanBytes(n) {
++	n = Number(n);
++	if (isNaN(n) || n <= 0) return '—';
++	var u = [ 'B', 'KB', 'MB', 'GB', 'TB' ], i = 0;
++	while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
++	return (i === 0 ? Math.round(n) : n.toFixed(1)) + ' ' + u[i];
++}
++
++function uptimeStr(s) {
++	var n = Number(s);
++	if (isNaN(n) || n < 0) return '—';
++	var d = Math.floor(n / 86400), h = Math.floor((n % 86400) / 3600), m = Math.floor((n % 3600) / 60);
++	if (d > 0) return d + ' 天 ' + h + ' 小时';
++	if (h > 0) return h + ' 小时 ' + m + ' 分';
++	if (m > 0) return m + ' 分';
++	return n + ' 秒';
++}
++
++function row(label, value, color) {
++	return E('div', { 'style': 'display:flex;justify-content:space-between;align-items:baseline;padding:5px 0' }, [
++		E('span', { 'style': 'color:#888;font-size:13px' }, [ label ]),
++		E('span', { 'style': 'font-size:13px;text-align:right;' + (color ? 'color:' + color + ';font-weight:600' : '') }, [ value ])
++	]);
++}
++
++function wanTitle(name) {
++	switch (name) {
++	case 'wan': return 'WAN1 · 光口上行';
++	case 'wan2': return 'WAN2 · 网口上行';
++	case 'wan3': return 'WAN3 · 网口上行';
++	case 'wan4': return 'WAN4 · 网口上行';
++	default: return name.toUpperCase();
++	}
++}
++
++function wanCard(wan) {
++	var disabled = wan.proto === 'none';
++	var up = wan.up === 'true' && !!wan.ip;
++	var color = up ? GREEN : (disabled ? GREY : RED);
++	var status = up ? '已连接' : (disabled ? '已禁用' : '未连接');
++	var rows = [
++		row('连接状态', status, color),
++		row('连接类型', protoLabel(wan.proto)),
++		row('物理端口', txt(wan.label)),
++		row('IP 地址', txt(wan.ip), up ? GREEN : null),
++		row('默认网关', txt(wan.gw)),
++		row('DNS 服务器', txt(wan.dns)),
++		row('已连接时长', uptimeStr(wan.uptime)),
++		row('下行 / 上行', humanBytes(wan.rx) + ' / ' + humanBytes(wan.tx)),
++		row('MAC 地址', txt(wan.mac))
++	];
++
++	return E('div', { 'class': 'cbi-section' }, [
++		E('h3', {}, 'WAN 状态 — ' + wanTitle(wan.name)),
++		E('div', {
++			'style': 'background:rgba(127,127,127,0.06);border:1px solid rgba(127,127,127,0.18);'
++				+ 'border-radius:12px;padding:10px 16px'
++		}, rows)
++	]);
++}
++
++/* 每个 WAN 接口的通用字段（连接类型 + 各协议凭据） */
++function addCommonOptions(s) {
++	var o;
++
++	o = s.option(form.ListValue, 'proto', '连接类型');
++	o.value('pppoe', 'PPPoE 拨号');
++	o.value('dhcp', 'DHCP 自动获取');
++	o.value('static', '静态 IP');
++	o.value('none', '禁用');
++	o.default = 'none';
++
++	o = s.option(form.Value, 'username', '宽带账号');
++	o.rmempty = true;
++	o.depends('proto', 'pppoe');
++
++	o = s.option(form.Value, 'password', '宽带密码');
++	o.password = true;
++	o.rmempty = true;
++	o.depends('proto', 'pppoe');
++
++	o = s.option(form.Value, 'ipaddr', 'IP 地址');
++	o.datatype = 'ip4addr';
++	o.rmempty = true;
++	o.depends('proto', 'static');
++
++	o = s.option(form.Value, 'netmask', '子网掩码');
++	o.datatype = 'ip4addr';
++	o.rmempty = true;
++	o.depends('proto', 'static');
++
++	o = s.option(form.Value, 'gateway', '默认网关');
++	o.datatype = 'ip4addr';
++	o.rmempty = true;
++	o.depends('proto', 'static');
++
++	o = s.option(form.DynamicList, 'dns', 'DNS 服务器');
++	o.datatype = 'ip4addr';
++	o.rmempty = true;
++	o.depends('proto', 'static');
++
++	o = s.option(form.Value, 'mtu', 'MTU');
++	o.datatype = 'uinteger';
++	o.placeholder = '1492';
++	o.rmempty = true;
++	o.description = 'PPPoE 通常为 1492，以太网为 1500。留空使用默认值。';
++}
++
++function buildForm() {
++	var m, s, o;
++
++	m = new form.Map('network', 'WAN 配置',
++		'支持多个外网接口：WAN1 为 PON 光口上行，WAN2/WAN3 可将网口作为第二/第三上行。' +
++		'选择网口作为上行后，保存并应用会自动把该网口从 LAN 桥中移除；' +
++		'若此时你正通过该网口访问本管理页，访问会中断，请改用其它 LAN 口或无线。');
++	m.readonly = !L.hasViewPermission();
++
++	/* WAN1：PON 光口 */
++	s = m.section(form.NamedSection, 'wan', 'interface', 'WAN1 · PON 光口上行');
++	s.addremove = false;
++
++	o = s.option(form.Value, 'device', '物理接口');
++	o.placeholder = 'pon0.41';
++	o.rmempty = true;
++	o.description = 'PON 光口上行接口，形如 pon0.41（VLAN 41）。';
++
++	addCommonOptions(s);
++
++	/* WAN2 / WAN3：网口上行 */
++	[ 'wan2', 'wan3' ].forEach(function(name, index) {
++		var sec = m.section(form.NamedSection, name, 'interface',
++			'WAN' + (index + 2) + ' · 网口上行');
++		sec.addremove = false;
++
++		o = sec.option(form.ListValue, 'device', '物理端口');
++		o.value('lan1', 'LAN4 (2.5G)');
++		o.value('lan2', 'LAN3');
++		o.value('lan3', 'LAN2');
++		o.value('lan4', 'LAN1');
++		o.rmempty = true;
++		o.description = '选择作为该 WAN 上行口的网口。保存并应用后，该网口会从 LAN 桥中移除。';
++
++		addCommonOptions(sec);
++	});
++
++	return m;
++}
++
++return view.extend({
++	load: function() {
++		return Promise.all([
++			uci.load('network'),
++			L.resolveDefault(fs.exec_direct('/usr/libexec/econet-wan-list'), null)
++				.then(function(out) {
++					try { return JSON.parse(out).wans || []; } catch (e) { return []; }
++				})
++		]);
++	},
++
++	render: function(data) {
++		var wans = data[1] || [];
++
++		return buildForm().render().then(function(map) {
++			var nodes = [];
++
++			wans.forEach(function(wan) { nodes.push(wanCard(wan)); });
++			nodes.push(map);
++
++			return E('div', { 'class': 'wan-config-wrap' }, nodes);
++		});
++	},
++
++	/* 保存并应用：先走标准保存+提交，再自动协调 LAN 桥端口 */
++	handleSaveApply: function(ev, mode) {
++		return this.super('handleSaveApply', ev, mode).then(L.bind(function() {
++			return fs.exec('/usr/libexec/econet-wan-apply').then(function(res) {
++				if (res.code !== 0)
++					throw new Error(res.stderr || res.stdout || '端口协调失败');
++			});
++		}, this));
++	}
++});
+diff --git a/luci-app-pon/htdocs/luci-static/resources/view/pon/config.js b/luci-app-pon/htdocs/luci-static/resources/view/pon/config.js
+index 70e497f..0b0f5c2 100644
+--- a/luci-app-pon/htdocs/luci-static/resources/view/pon/config.js
++++ b/luci-app-pon/htdocs/luci-static/resources/view/pon/config.js
+@@ -13,13 +13,13 @@ function validatePrintableAscii(value, minimum, maximum) {
+ 		return true;
+ 
+ 	if (!/^[\x20-\x7e]+$/.test(value))
+-		return _('Only printable ASCII characters are allowed.');
++		return _('仅允许可打印的 ASCII 字符。');
+ 
+ 	if (value.length < minimum || value.length > maximum) {
+ 		if (minimum === maximum)
+-			return _('The value must contain exactly %d bytes.').format(maximum);
++			return _('长度必须正好为 %d 字节。').format(maximum);
+ 
+-		return _('The value must contain between %d and %d bytes.')
++		return _('长度必须在 %d 到 %d 字节之间。')
+ 			.format(minimum, maximum);
+ 	}
+ 
+@@ -40,14 +40,14 @@ function validateSerialNumber(sectionId, value) {
+ 	    /^[A-Za-z0-9]{4}[0-9a-fA-F]{8}$/.test(value))
+ 		return true;
+ 
+-	return _('Use 16 hexadecimal digits or VEND followed by 8 hexadecimal digits.');
++	return _('使用 16 位十六进制，或 VEND 后跟 8 位十六进制。');
+ }
+ 
+ function validateChipsetId(sectionId, value) {
+ 	if (value == null || value === '' || /^[0-9a-fA-F]{16}$/.test(value))
+ 		return true;
+ 
+-	return _('Use 16 hexadecimal digits.');
++	return _('使用 16 位十六进制。');
+ }
+ 
+ function isEponMode(mode) {
+@@ -85,11 +85,77 @@ function parseStorageList(output) {
+ 	});
+ }
+ 
++/* 卡片化美化样式：仅在当前页面注入，导航离开后随页面销毁 */
++var CARD_CSS = [
++	'.pon-config-wrap .cbi-map { max-width: 980px; }',
++
++	'.pon-config-wrap .cbi-map-descr, .pon-config-wrap .cbi-section-descr {',
++	'	font-size: 12px; color: #8a94a0; line-height: 1.6;',
++	'}',
++	'.pon-config-wrap .cbi-map-descr a { color: #2980b9; }',
++
++	'.pon-config-wrap .cbi-section {',
++	'	background: #ffffff;',
++	'	border: 1px solid #e6e9ed;',
++	'	border-radius: 12px;',
++	'	padding: 16px 20px 18px;',
++	'	margin-bottom: 16px;',
++	'	box-shadow: 0 1px 3px rgba(16,42,67,0.06);',
++	'	box-sizing: border-box;',
++	'}',
++
++	'.pon-config-wrap .cbi-section > h3 {',
++	'	font-size: 15px; font-weight: 600; color: #2c3e50;',
++	'	border-left: 4px solid #2980b9;',
++	'	padding: 1px 0 1px 10px;',
++	'	margin: 0 0 12px;',
++	'}',
++
++	'.pon-config-wrap .cbi-value {',
++	'	padding: 7px 0;',
++	'	border-bottom: 1px dashed #f0f2f5;',
++	'}',
++	'.pon-config-wrap .cbi-value:last-child { border-bottom: none; }',
++
++	'.pon-config-wrap .cbi-value-title {',
++	'	font-size: 13px; color: #4a5568; font-weight: 500;',
++	'	width: 220px;',
++	'}',
++
++	'.pon-config-wrap .cbi-value-field { font-size: 13px; }',
++
++	'.pon-config-wrap .cbi-input-text,',
++	'.pon-config-wrap .cbi-input-password,',
++	'.pon-config-wrap .cbi-input-select {',
++	'	border-radius: 8px;',
++	'	border-color: #d7dde3;',
++	'}',
++
++	'.pon-config-wrap .cbi-input-select { min-width: 240px; }',
++
++	'.pon-config-wrap .cbi-button { border-radius: 8px; }',
++	'.pon-config-wrap .cbi-button-action { background: #2980b9; border-color: #2980b9; color: #fff; }',
++	'.pon-config-wrap .cbi-button-save { background: #27ae60; border-color: #27ae60; color: #fff; }',
++
++	'.pon-config-wrap .cbi-tabmenu {',
++	'	border-bottom: 2px solid #eef1f4;',
++	'	margin-bottom: 12px;',
++	'}',
++	'.pon-config-wrap .cbi-tab {',
++	'	border-radius: 8px 8px 0 0;',
++	'	font-size: 13px;',
++	'}',
++
++	'.pon-config-wrap .cbi-page-actions { padding-top: 4px; }',
++
++	'.pon-config-wrap .cbi-descr { font-size: 12px; color: #8a94a0; }'
++].join('\n');
++
+ return view.extend({
+ 	load: function() {
+ 		return fs.exec('/usr/libexec/airoha-pon-data', [ 'list' ]).then(function(result) {
+ 			if (result.code != 0)
+-				throw new Error(result.stderr || result.stdout || _('Unable to list storage.'));
++				throw new Error(result.stderr || result.stdout || _('无法列出存储。'));
+ 
+ 			return parseStorageList(result.stdout);
+ 		});
+@@ -101,10 +167,10 @@ return view.extend({
+ 		return ui.uploadFile('/tmp/pon-board-data.bin').then(function() {
+ 			return fs.exec('/usr/libexec/airoha-pon-data', [ 'write', storage.id ]).then(function(result) {
+ 				if (result.code != 0)
+-					throw new Error(result.stderr || result.stdout || _('Write failed.'));
++					throw new Error(result.stderr || result.stdout || _('写入失败。'));
+ 
+ 				var message = [
+-					_('Board data written to %s and verified. Reboot the device to apply it.')
++					_('板级数据已写入 %s 并校验通过，重启设备后生效。')
+ 						.format(storage.label)
+ 				];
+ 				if (result.stdout.trim())
+@@ -112,7 +178,7 @@ return view.extend({
+ 				ui.addNotification(null, E('p', message));
+ 			}).catch(function(error) {
+ 				ui.addNotification(null, E('p', [
+-					_('Writing board data failed: %s').format(error.message)
++					_('写入板级数据失败：%s').format(error.message)
+ 				]));
+ 			});
+ 		});
+@@ -121,127 +187,126 @@ return view.extend({
+ 	render: function(storages) {
+ 		var m, s, o, selector;
+ 
+-		m = new form.Map('pon', _('PON'),
+-			_('Project source:') +
+-			' <a href="https://github.com/pbs05/openwrt-pon-userspace/tree/main/luci-app-pon" target="_blank" rel="noreferrer noopener">openwrt-pon-userspace/luci-app-pon</a>');
++		m = new form.Map('pon', _('PON 配置'),
++			_('线路模式与注册标识需重启 PON 接口后生效。修改前请确认已了解运营商的要求，误改可能导致无法上线。'));
+ 		m.readonly = !L.hasViewPermission();
+ 
+-		s = m.section(form.TypedSection, 'xpon', _('PON line'));
++		s = m.section(form.TypedSection, 'xpon', _('PON 线路'));
+ 		s.anonymous = false;
+ 		s.addremove = false;
+-		s.description = _('Line mode and registration identity take effect after the PON interface restarts.');
++		s.description = _('选择线路模式，并填写运营商分配的注册标识。');
+ 
+-		o = s.option(form.DummyValue, 'device', _('PON interface'));
++		o = s.option(form.DummyValue, 'device', _('PON 接口'));
+ 		o.default = '-';
+ 
+-		o = s.option(form.ListValue, 'mode', _('Line mode'));
++		o = s.option(form.ListValue, 'mode', _('线路模式'));
+ 		o.default = '';
+-		o.value('', _('Driver default'));
++		o.value('', _('驱动默认'));
+ 		o.value('xgpon', _('XG-PON'));
+ 		o.value('xgspon', _('XGS-PON'));
+ 		o.value('epon-10g-1g', _('10G-EPON 10G/1G'));
+ 		o.value('epon-10g-10g', _('10G-EPON 10G/10G'));
+ 
+-		o = s.option(form.Value, 'serial_number', _('Serial number (SN)'));
+-		o.placeholder = _('Board serial number');
++		o = s.option(form.Value, 'serial_number', _('序列号 (SN)'));
++		o.placeholder = _('设备序列号');
+ 		o.rmempty = true;
+ 		o.validate = validateSerialNumber;
+ 		o.depends('mode', '');
+ 		o.depends('mode', 'xgpon');
+ 		o.depends('mode', 'xgspon');
+ 
+-		o = s.option(form.Value, 'registration_id', _('Registration-ID'));
++		o = s.option(form.Value, 'registration_id', _('注册 ID (Registration-ID)'));
+ 		o.password = true;
+ 		o.rmempty = true;
+ 		o.depends('mode', '');
+ 		o.depends('mode', 'xgpon');
+ 		o.depends('mode', 'xgspon');
+ 		o.validate = asciiLength(1, 36);
+-		o.description = _('Optional; sent as all zeros when empty.');
++		o.description = _('可选；留空时以全 0 发送。');
+ 
+-		s = m.section(form.TypedSection, 'omci', _('OMCI settings'));
++		s = m.section(form.TypedSection, 'omci', _('OMCI 设置'));
+ 		s.anonymous = false;
+ 		s.addremove = false;
+ 		s.filter = function(sectionId) {
+ 			return !sectionUsesEpon(sectionId);
+ 		};
+-		s.tab('authentication', _('Authentication'));
+-		s.tab('identity', _('ONU identity'));
+-		s.tab('compatibility', _('Compatibility'));
++		s.tab('authentication', _('认证'));
++		s.tab('identity', _('ONU 标识'));
++		s.tab('compatibility', _('兼容性'));
+ 
+-		o = s.taboption('authentication', form.DummyValue, 'line', _('XG-PON configuration'));
++		o = s.taboption('authentication', form.DummyValue, 'line', _('XG-PON 配置'));
+ 		o.default = '-';
+ 
+-		o = s.taboption('authentication', form.DummyValue, 'device', _('OMCI interface'));
++		o = s.taboption('authentication', form.DummyValue, 'device', _('OMCI 接口'));
+ 		o.default = '-';
+ 
+ 		o = s.taboption('authentication', form.Value, 'loid', _('LOID'));
+ 		o.rmempty = true;
+ 		o.validate = asciiLength(1, 24);
+ 
+-		o = s.taboption('authentication', form.Value, 'loid_password', _('LOID password'));
++		o = s.taboption('authentication', form.Value, 'loid_password', _('LOID 密码'));
+ 		o.password = true;
+ 		o.rmempty = true;
+ 		o.validate = asciiLength(1, 12);
+ 
+-		o = s.taboption('identity', form.Value, 'vendor_id', _('Vendor ID'));
++		o = s.taboption('identity', form.Value, 'vendor_id', _('厂商 ID (Vendor ID)'));
+ 		o.rmempty = true;
+ 		o.validate = asciiLength(4, 4);
+-		o.description = _('Usually the same as the first four characters of the serial number.');
++		o.description = _('通常与序列号前四个字符一致。');
+ 
+-		o = s.taboption('identity', form.Value, 'equipment_id', _('Equipment ID'));
++		o = s.taboption('identity', form.Value, 'equipment_id', _('设备 ID (Equipment ID)'));
+ 		o.rmempty = true;
+ 		o.validate = asciiLength(1, 20);
+ 
+-		o = s.taboption('identity', form.Value, 'hardware_version', _('Hardware version'));
++		o = s.taboption('identity', form.Value, 'hardware_version', _('硬件版本'));
+ 		o.rmempty = true;
+ 		o.validate = asciiLength(1, 14);
+ 
+-		o = s.taboption('identity', form.Value, 'software_version', _('Software version'));
++		o = s.taboption('identity', form.Value, 'software_version', _('软件版本'));
+ 		o.rmempty = true;
+ 		o.validate = asciiLength(1, 14);
+ 
+-		o = s.taboption('identity', form.Value, 'operator_id', _('Operator ID'));
++		o = s.taboption('identity', form.Value, 'operator_id', _('运营商 ID'));
+ 		o.rmempty = true;
+ 		o.validate = asciiLength(1, 4);
+ 
+-		o = s.taboption('compatibility', form.ListValue, 'omcc_version', _('OMCC version'));
++		o = s.taboption('compatibility', form.ListValue, 'omcc_version', _('OMCC 版本'));
+ 		o.value('0xb0', '0xb0');
+ 		o.value('0x86', '0x86');
+ 		o.default = '0xb0';
+ 		o.rmempty = false;
+-		o.description = _('If the ONU cannot register with a Huawei OLT, try OMCC version 0x86.');
++		o.description = _('若 ONU 无法在华为 OLT 上注册，可尝试 OMCC 版本 0x86。');
+ 
+-		o = s.taboption('compatibility', form.Flag, 'alcl_hgu', _('ALCL HGU port layout'));
++		o = s.taboption('compatibility', form.Flag, 'alcl_hgu', _('ALCL HGU 端口布局'));
+ 		o.default = '0';
+ 		o.rmempty = true;
+ 
+-		o = s.taboption('compatibility', form.Flag, 'disable_enhanced_security', _('Disable enhanced security (Class 332)'));
++		o = s.taboption('compatibility', form.Flag, 'disable_enhanced_security', _('禁用增强安全 (Class 332)'));
+ 		o.default = '0';
+ 		o.rmempty = true;
+ 
+-		o = s.taboption('compatibility', form.Value, 'alloc_id_timeout', _('Alloc-ID wait timeout'));
++		o = s.taboption('compatibility', form.Value, 'alloc_id_timeout', _('Alloc-ID 等待超时'));
+ 		o.datatype = 'uinteger';
+ 		o.placeholder = '30';
+ 		o.rmempty = true;
+-		o.description = _('Seconds a data path may wait for PLOAM to assign its Alloc-ID before it is reported as failed. The ONU keeps waiting afterwards; 0 disables the timeout.');
++		o.description = _('数据通路等待 PLOAM 分配 Alloc-ID 的最长秒数，超时视为失败；0 表示不超时。');
+ 
+-		s = m.section(form.TypedSection, 'oam', _('EPON OAM settings'));
++		s = m.section(form.TypedSection, 'oam', _('EPON OAM 设置'));
+ 		s.anonymous = false;
+ 		s.addremove = false;
+ 		s.filter = function(sectionId) {
+ 			return sectionUsesEpon(sectionId);
+ 		};
+-		s.tab('authentication', _('Authentication'));
+-		s.tab('identity', _('ONU identity'));
++		s.tab('authentication', _('认证'));
++		s.tab('identity', _('ONU 标识'));
+ 
+-		o = s.taboption('authentication', form.DummyValue, 'line', _('EPON configuration'));
++		o = s.taboption('authentication', form.DummyValue, 'line', _('EPON 配置'));
+ 		o.default = '-';
+ 
+-		o = s.taboption('authentication', form.DummyValue, 'device', _('OAM interface'));
++		o = s.taboption('authentication', form.DummyValue, 'device', _('OAM 接口'));
+ 		o.default = '-';
+ 
+-		o = s.taboption('authentication', form.ListValue, 'operator', _('OAM profile'));
++		o = s.taboption('authentication', form.ListValue, 'operator', _('OAM 模板'));
+ 		o.default = 'ctc';
+ 		o.value('ieee', _('IEEE 802.3ah'));
+ 		o.value('ctc', _('IEEE 802.3ah + CTC'));
+@@ -251,69 +316,74 @@ return view.extend({
+ 		o.depends('operator', 'ctc');
+ 		o.validate = asciiLength(1, 24);
+ 
+-		o = s.taboption('authentication', form.Value, 'loid_password', _('LOID password'));
++		o = s.taboption('authentication', form.Value, 'loid_password', _('LOID 密码'));
+ 		o.password = true;
+ 		o.rmempty = true;
+ 		o.depends('operator', 'ctc');
+ 		o.validate = asciiLength(1, 12);
+ 
+-		o = s.taboption('identity', form.Value, 'vendor_id', _('Vendor ID'));
++		o = s.taboption('identity', form.Value, 'vendor_id', _('厂商 ID (Vendor ID)'));
+ 		o.rmempty = true;
+ 		o.validate = asciiLength(4, 4);
+ 
+-		o = s.taboption('identity', form.Value, 'model', _('ONU short model'));
++		o = s.taboption('identity', form.Value, 'model', _('ONU 型号缩写'));
+ 		o.rmempty = true;
+ 		o.validate = asciiLength(4, 4);
+ 
+-		o = s.taboption('identity', form.Value, 'equipment_id', _('Equipment ID'));
++		o = s.taboption('identity', form.Value, 'equipment_id', _('设备 ID (Equipment ID)'));
+ 		o.rmempty = true;
+ 		o.validate = asciiLength(1, 16);
+ 
+-		o = s.taboption('identity', form.Value, 'hardware_version', _('Hardware version'));
++		o = s.taboption('identity', form.Value, 'hardware_version', _('硬件版本'));
+ 		o.rmempty = true;
+ 		o.validate = asciiLength(1, 8);
+ 
+-		o = s.taboption('identity', form.Value, 'software_version', _('Software version'));
++		o = s.taboption('identity', form.Value, 'software_version', _('软件版本'));
+ 		o.rmempty = true;
+ 		o.validate = asciiLength(1, 16);
+ 
+-		o = s.taboption('identity', form.Value, 'firmware_version', _('Firmware version'));
++		o = s.taboption('identity', form.Value, 'firmware_version', _('固件版本'));
+ 		o.rmempty = true;
+ 		o.validate = asciiLength(1, 127);
+ 
+-		o = s.taboption('identity', form.Value, 'chipset_id', _('Chipset ID'));
++		o = s.taboption('identity', form.Value, 'chipset_id', _('芯片组 ID'));
+ 		o.rmempty = true;
+ 		o.validate = validateChipsetId;
+ 
+-		o = s.taboption('identity', form.Value, 'ge_ports', _('Ethernet port count'));
++		o = s.taboption('identity', form.Value, 'ge_ports', _('以太网端口数'));
+ 		o.default = '1';
+ 		o.datatype = 'range(1,64)';
+ 
+ 		return m.render().then(L.bind(function(map) {
++			var out = E('div', { 'class': 'pon-config-wrap' }, [
++				E('style', { 'type': 'text/css' }, CARD_CSS),
++				map
++			]);
++
+ 			if (!storages.length)
+-				return map;
++				return out;
+ 
+ 			selector = E('select', { 'class': 'cbi-input-select' },
+ 				storages.map(function(storage, index) {
+ 					return E('option', { 'value': String(index) }, storage.label);
+ 				}));
+ 
+-			return E([], [ map,
+-				E('div', { 'class': 'cbi-section' }, [
+-					E('h3', {}, _('PON board data')),
+-					E('div', { 'class': 'cbi-value' }, [
+-						E('label', { 'class': 'cbi-value-title' }, _('Target storage')),
+-						E('div', { 'class': 'cbi-value-field' }, [
+-							selector,
+-							E('button', {
+-								'class': 'cbi-button cbi-button-action',
+-								'disabled': m.readonly || null,
+-								'click': ui.createHandlerFn(this, 'handleBoardDataUpload', storages, selector)
+-							}, [ _('Upload and write') ])
+-						])
++			out.appendChild(E('div', { 'class': 'cbi-section' }, [
++				E('h3', {}, _('PON 板级数据')),
++				E('div', { 'class': 'cbi-value' }, [
++					E('label', { 'class': 'cbi-value-title' }, _('目标存储')),
++					E('div', { 'class': 'cbi-value-field' }, [
++						selector,
++						E('button', {
++							'class': 'cbi-button cbi-button-action',
++							'disabled': m.readonly || null,
++							'click': ui.createHandlerFn(this, 'handleBoardDataUpload', storages, selector)
++						}, [ _('上传并写入') ])
+ 					])
+ 				])
+-			]);
++			]));
++
++			return out;
+ 		}, this));
+ 	}
+ });
+diff --git a/luci-app-pon/htdocs/luci-static/resources/view/pon/status.js b/luci-app-pon/htdocs/luci-static/resources/view/pon/status.js
+index 0a1941a..af274f2 100644
+--- a/luci-app-pon/htdocs/luci-static/resources/view/pon/status.js
++++ b/luci-app-pon/htdocs/luci-static/resources/view/pon/status.js
+@@ -19,8 +19,8 @@ function modeLabel(mode) {
+ 	case 'epon-1g': return _('EPON 1G/1G');
+ 	case 'epon-10g-1g': return _('10G-EPON 10G/1G');
+ 	case 'epon-10g-10g': return _('10G-EPON 10G/10G');
+-	case 'none': return _('Not active');
+-	default: return mode || _('Not active');
++	case 'none': return _('未激活');
++	default: return mode || _('未激活');
+ 	}
+ }
+ 
+@@ -42,133 +42,133 @@ function getLineModes(item) {
+ 
+ function displayBoolean(value) {
+ 	if (value === true || value === 1 || value === '1')
+-		return _('Yes', 'PON status boolean');
++		return _('是');
+ 	if (value === false || value === 0 || value === '0')
+-		return _('No', 'PON status boolean');
+-	return _('Unknown');
++		return _('否');
++	return _('未知');
+ }
+ 
+ function displayFrontendMetric(frontend, field, unit) {
+ 	if (frontend.error)
+-		return _('Read failed');
++		return _('读取失败');
+ 	if (!Object.prototype.hasOwnProperty.call(frontend, field))
+-		return _('Not supported');
++		return _('不支持');
+ 	return Number(frontend[field]).toFixed(2) + ' ' + unit;
+ }
+ 
+ function displayLifecycle(value) {
+ 	switch (value) {
+-	case 'stopped': return _('Stopped');
+-	case 'wait-optical-signal': return _('Waiting for optical signal');
+-	case 'pma-configured': return _('PMA configured');
+-	case 'wait-line-sync': return _('Waiting for line synchronization');
+-	case 'protocol-activating': return _('Protocol activation in progress');
+-	case 'operational': return _('Operational');
+-	case 'error': return _('Error');
+-	default: return value || _('Unknown');
++	case 'stopped': return _('已停止');
++	case 'wait-optical-signal': return _('等待光信号');
++	case 'pma-configured': return _('PMA 已配置');
++	case 'wait-line-sync': return _('等待线路同步');
++	case 'protocol-activating': return _('协议激活中');
++	case 'operational': return _('正常运行');
++	case 'error': return _('错误');
++	default: return value || _('未知');
+ 	}
+ }
+ 
+ function displayMpcpState(value) {
+ 	switch (value) {
+-	case 'wait': return _('Waiting for discovery');
+-	case 'registering': return _('Waiting for Discovery Gate');
+-	case 'register-request': return _('Register Request sent');
+-	case 'register-pending': return _('Register received; ACK pending');
+-	case 'registered': return _('Registered');
+-	case 'denied': return _('Registration denied');
+-	default: return value || _('Unknown');
++	case 'wait': return _('等待发现');
++	case 'registering': return _('等待 Discovery Gate');
++	case 'register-request': return _('已发送注册请求');
++	case 'register-pending': return _('已收到注册，等待 ACK');
++	case 'registered': return _('已注册');
++	case 'denied': return _('注册被拒绝');
++	default: return value || _('未知');
+ 	}
+ }
+ 
+ function displayOnuState(value) {
+ 	switch (value) {
+-	case 'O1': return _('O1 — Initial');
+-	case 'O2_3': return _('O2-3 — Serial number');
+-	case 'O4': return _('O4 — Ranging');
+-	case 'O5': return _('O5 — Operation');
+-	case 'O7': return _('O7 — Emergency stop');
+-	default: return value || _('Unknown');
++	case 'O1': return _('O1 — 初始状态');
++	case 'O2_3': return _('O2-3 — 序列号');
++	case 'O4': return _('O4 — 测距');
++	case 'O5': return _('O5 — 运行');
++	case 'O7': return _('O7 — 紧急停止');
++	default: return value || _('未知');
+ 	}
+ }
+ 
+ function displaySync(value) {
+-	if (value === 'not-applicable') return _('Not applicable');
++	if (value === 'not-applicable') return _('不适用');
+ 	switch (value) {
+-	case 'hunt': return _('Hunt');
+-	case 'pre-sync': return _('Pre-sync');
+-	case 'in-sync': return _('Synchronized');
+-	case 're-sync': return _('Re-synchronizing');
+-	default: return value || _('Unknown');
++	case 'hunt': return _('搜索');
++	case 'pre-sync': return _('预同步');
++	case 'in-sync': return _('已同步');
++	case 're-sync': return _('重新同步中');
++	default: return value || _('未知');
+ 	}
+ }
+ 
+ function displayAuthentication(value) {
+ 	switch (value) {
+-	case 'not-requested': return _('OLT did not request authentication');
+-	case 'pending': return _('Pending');
+-	case 'not-reported': return _('Not reported');
+-	case 'not-authenticated': return _('Not authenticated');
+-	case 'accepted': return _('Accepted');
+-	case 'loid-not-found': return _('LOID does not exist');
+-	case 'password-mismatch': return _('LOID exists, but the password is incorrect');
+-	case 'loid-conflict': return _('LOID is already authenticated by another ONU');
+-	case 'reserved-status': return _('Reserved authentication status');
+-	default: return value || _('Unknown');
++	case 'not-requested': return _('OLT 未请求认证');
++	case 'pending': return _('等待中');
++	case 'not-reported': return _('未上报');
++	case 'not-authenticated': return _('未认证');
++	case 'accepted': return _('认证通过');
++	case 'loid-not-found': return _('LOID 不存在');
++	case 'password-mismatch': return _('LOID 存在但密码错误');
++	case 'loid-conflict': return _('LOID 已被其他 ONU 认证');
++	case 'reserved-status': return _('保留的认证状态');
++	default: return value || _('未知');
+ 	}
+ }
+ 
+ function displayBackendState(value) {
+ 	switch (value) {
+-	case 'inactive': return _('PON line stopped');
+-	case 'waiting-for-gem': return _('Waiting for GEM configuration');
+-	case 'waiting-for-alloc-id': return _('Waiting for PLOAM Alloc-ID assignment');
+-	case 'alloc-id-timeout': return _('PLOAM did not assign the Alloc-IDs in time');
+-	case 'kernel-mapping-present': return _('Existing kernel mapping');
+-	case 'applied': return _('Applied');
+-	case 'multiple-gems-unsupported': return _('Multiple data paths require packet classification');
+-	case 'apply-failed': return _('Failed to apply mapping');
+-	case 'clear-failed': return _('Failed to clear mapping');
+-	default: return value || _('Unknown');
++	case 'inactive': return _('PON 线路已停止');
++	case 'waiting-for-gem': return _('等待 GEM 配置');
++	case 'waiting-for-alloc-id': return _('等待 PLOAM Alloc-ID 分配');
++	case 'alloc-id-timeout': return _('PLOAM 未及时分配 Alloc-ID');
++	case 'kernel-mapping-present': return _('已存在内核映射');
++	case 'applied': return _('已生效');
++	case 'multiple-gems-unsupported': return _('多数据通路需要报文分类');
++	case 'apply-failed': return _('映射应用失败');
++	case 'clear-failed': return _('映射清除失败');
++	default: return value || _('未知');
+ 	}
+ }
+ 
+ function displayCtcDiscovery(value) {
+ 	switch (value) {
+-	case 'passive-wait': return _('Waiting for CTC discovery');
+-	case 'version-offered': return _('CTC version offered');
+-	case 'operational': return _('Operational');
+-	default: return value || _('Unknown');
++	case 'passive-wait': return _('等待 CTC 发现');
++	case 'version-offered': return _('已提供 CTC 版本');
++	case 'operational': return _('正常运行');
++	default: return value || _('未知');
+ 	}
+ }
+ 
+ function displayVlanMode(value) {
+ 	switch (value) {
+-	case 0: return _('Transparent');
+-	case 1: return _('Tag');
+-	case 2: return _('Translation');
+-	case 3: return _('N:1 aggregation');
++	case 0: return _('透传');
++	case 1: return _('打标签');
++	case 2: return _('转换');
++	case 3: return _('N:1 汇聚');
+ 	case 4: return _('Trunk');
+-	default: return _('Not provisioned');
++	default: return _('未下发');
+ 	}
+ }
+ 
+ function displayVlanIds(values) {
+ 	return Array.isArray(values.vlan_ids) && values.vlan_ids.length > 0
+-		? values.vlan_ids.join(', ') : _('Not provisioned');
++		? values.vlan_ids.join(', ') : _('未下发');
+ }
+ 
+ function displayOmciVlanIds(values) {
+ 	if (Array.isArray(values.vlan_ids) && values.vlan_ids.length > 0)
+ 		return values.vlan_ids.join(', ');
+ 	if (values.data_path_all_vlans === true)
+-		return _('Any VLAN (transparent)');
+-	return _('Not provisioned');
++		return _('任意 VLAN（透传）');
++	return _('未下发');
+ }
+ 
+ function displayMulticastVlanIds(values) {
+ 	return Array.isArray(values.multicast_vlan_ids) && values.multicast_vlan_ids.length > 0
+-		? values.multicast_vlan_ids.join(', ') : _('Not provisioned');
++		? values.multicast_vlan_ids.join(', ') : _('未下发');
+ }
+ 
+ function displayIgmpUpstreamVlanIds(values) {
+@@ -176,16 +176,16 @@ function displayIgmpUpstreamVlanIds(values) {
+ 		return values.igmp_upstream_vlan_ids.join(', ');
+ 	if (Array.isArray(values.igmp_upstream_tag_controls) &&
+ 	    values.igmp_upstream_tag_controls.indexOf(0) >= 0)
+-		return _('Unchanged');
+-	return _('Not provisioned');
++		return _('不变');
++	return _('未下发');
+ }
+ 
+ function displayIgmpTagControl(values) {
+ 	var labels = {
+-		0: _('Transparent'),
+-		1: _('Add tag'),
+-		2: _('Replace TCI'),
+-		3: _('Replace VID')
++		0: _('透传'),
++		1: _('添加标签'),
++		2: _('替换 TCI'),
++		3: _('替换 VID')
+ 	};
+ 
+ 	return Array.isArray(values.igmp_upstream_tag_controls) &&
+@@ -193,14 +193,28 @@ function displayIgmpTagControl(values) {
+ 		? values.igmp_upstream_tag_controls.map(function(value) {
+ 			return labels[value] || String(value);
+ 		}).join(', ')
+-		: _('Not provisioned');
++		: _('未下发');
+ }
+ 
+ function displayBroadcastKeys(values) {
+ 	if (!values.enhanced_security)
+-		return _('Enhanced security disabled');
++		return _('增强安全已禁用');
+ 	return Array.isArray(values.broadcast_key_indexes) && values.broadcast_key_indexes.length > 0
+-		? _('Key index %s').format(values.broadcast_key_indexes.join(', ')) : _('Not provisioned');
++		? _('密钥索引 %s').format(values.broadcast_key_indexes.join(', ')) : _('未下发');
++}
++
++function humanBytes(n) {
++	n = Number(n);
++	if (isNaN(n) || n <= 0) return '—';
++	var u = [ 'B', 'KB', 'MB', 'GB', 'TB' ], i = 0;
++	while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
++	return (i === 0 ? Math.round(n) : n.toFixed(1)) + ' ' + u[i];
++}
++
++function loadNetworkInfo() {
++	return L.resolveDefault(fs.exec_direct('/usr/libexec/econet-pon-detail'), null).then(function(output) {
++		try { return JSON.parse(output); } catch (e) { return null; }
++	});
+ }
+ 
+ function loadProtocolStatus(section, unavailable, invalid) {
+@@ -229,7 +243,7 @@ function loadStatus() {
+ 		var device = section.device || '';
+ 
+ 		if (!device)
+-			return Promise.resolve({ section: section, line: {}, error: _('No device configured') });
++			return Promise.resolve({ section: section, line: {}, error: _('未配置设备') });
+ 		return L.resolveDefault(fs.exec_direct('/usr/sbin/ponctl',
+ 			[ '--device', device, 'status', '--json' ]), null).then(function(output) {
+ 			var snapshot;
+@@ -239,8 +253,8 @@ function loadStatus() {
+ 					throw new Error('status schema');
+ 			} catch (error) {
+ 				return { section: section, line: {},
+-					error: output == null ? _('Device unavailable') :
+-						_('Invalid status response') };
++					error: output == null ? _('设备不可用') :
++						_('无效的状态响应') };
+ 			}
+ 			return {
+ 				section: section,
+@@ -260,24 +274,25 @@ function loadStatus() {
+ 				return mode.indexOf('epon-') !== 0;
+ 			}).map(function(section) {
+ 				return loadProtocolStatus(section,
+-					_('Unable to read OMCI status'), _('Invalid OMCI status response'));
++					_('无法读取 OMCI 状态'), _('无效的 OMCI 状态响应'));
+ 			})),
+ 			Promise.all(uci.sections('pon', 'oam').filter(function(section) {
+ 				var line = lineByName[section.line], mode = line ? line.mode || '' : '';
+ 				return mode.indexOf('epon-') === 0;
+ 			}).map(function(section) {
+ 				return loadProtocolStatus(section,
+-					_('Unable to read OAM status'), _('Invalid OAM status response'));
+-		}))
++					_('无法读取 OAM 状态'), _('无效的 OAM 状态响应'));
++		})),
++		loadNetworkInfo()
+ 	]).then(function(results) {
+-		return { lines: results[0], omci: results[1], oam: results[2] };
++		return { lines: results[0], omci: results[1], oam: results[2], network: results[3] };
+ 	});
+ }
+ 
+ function row(label, value) {
+ 	return E('tr', { 'class': 'tr' }, [
+ 		E('td', { 'class': 'td left', 'style': 'width: 42%' }, label),
+-		E('td', { 'class': 'td left' }, value == null || value === '' ? _('Unknown') : String(value))
++		E('td', { 'class': 'td left' }, value == null || value === '' ? _('未知') : String(value))
+ 	]);
+ }
+ 
+@@ -299,10 +314,10 @@ function detailsTable(title, rows, instance) {
+ 
+ function modeRows(mode) {
+ 	return [
+-		row(_('Current line mode'), modeLabel(mode.active)),
+-		row(_('Configured line mode'), modeLabel(mode.configured)),
+-		row(_('Configuration state'), !mode.active ? _('Line stopped') :
+-			(mode.pending ? _('Takes effect after interface restart') : _('Applied')))
++		row(_('当前线路模式'), modeLabel(mode.active)),
++		row(_('配置的线路模式'), modeLabel(mode.configured)),
++		row(_('配置状态'), !mode.active ? _('线路已停止') :
++			(mode.pending ? _('接口重启后生效') : _('已生效')))
+ 	];
+ }
+ 
+@@ -313,148 +328,209 @@ function renderLine(item) {
+ 	var counters = item.counters || {};
+ 	var datapath = item.datapath || {};
+ 	var mode = getLineModes(item);
+-	var title = _('PON line: %s (%s)').format(item.section['.name'], item.section.device || '-');
++	var title = _('PON 线路：%s (%s)').format(item.section['.name'], item.section.device || '-');
+ 	var main = modeRows(mode);
+ 	var details;
+ 
+ 	if (item.error)
+-		return { mode: mode.shown, nodes: [ statusTable(title, [ row(_('Error'), item.error) ]) ] };
++		return { mode: mode.shown, nodes: [ statusTable(title, [ row(_('错误'), item.error) ]) ] };
+ 	main.push(
+-		row(_('Line state'), displayLifecycle(line.lifecycle)),
+-		row(_('Optical signal detected'), displayBoolean(line.optical_signal)),
+-		row(_('Receive optical power'), displayFrontendMetric(
++		row(_('线路状态'), displayLifecycle(line.lifecycle)),
++		row(_('检测到光信号'), displayBoolean(line.optical_signal)),
++		row(_('接收光功率'), displayFrontendMetric(
+ 			frontend, 'rx_power_dbm', 'dBm')),
+-		row(_('Transmit optical power'), displayFrontendMetric(
++		row(_('发送光功率'), displayFrontendMetric(
+ 			frontend, 'tx_power_dbm', 'dBm')),
+-		row(_('Optical frontend temperature'), displayFrontendMetric(
+-			frontend, 'temperature_celsius', '°C'))
++		row(_('光模块温度'), displayFrontendMetric(
++			frontend, 'temperature_celsius', '°C')),
++		row(_('偏置电流'), displayFrontendMetric(
++			frontend, 'tx_bias_ma', 'mA')),
++		row(_('供电电压'), displayFrontendMetric(
++			frontend, 'voltage_volts', 'V'))
+ 	);
+ 	if (isEponMode(mode.shown)) {
+ 		main.push(
+-			row(_('PCS synchronized'), displayBoolean(line.pcs_sync)),
+-			row(_('MPCP state'), displayMpcpState(registration.mpcp_state)),
+-			row(_('LLID0'), registration.llid_valid === true ? registration.llid : _('Not assigned')),
+-			row(_('LLID0 data path configured'), displayBoolean(datapath.data_path_configured)),
+-			row(_('Upstream burst transmitter ready'), displayBoolean(registration.upstream_tx_armed))
++			row(_('PCS 同步'), displayBoolean(line.pcs_sync)),
++			row(_('MPCP 状态'), displayMpcpState(registration.mpcp_state)),
++			row(_('LLID0（OLT 分配）'), registration.llid_valid === true ? registration.llid : _('未分配')),
++			row(_('数据通路已配置'), displayBoolean(datapath.data_path_configured)),
++			row(_('业务就绪'), displayBoolean(datapath.service_ready)),
++			row(_('上行突发发送就绪'), displayBoolean(registration.upstream_tx_armed))
+ 		);
+ 		details = [
+-			row(_('Last start error'), line.last_start_error),
+-			row(_('PCS profile'), line.pcs_profile_valid ? line.pcs_profile : _('Not configured')),
+-			row(_('Receiver activation count'), counters.rx_start_count),
+-			row(_('PCS synchronization losses'), counters.sync_losses),
+-			row(_('PCS recovery attempts'), counters.recoveries),
+-			row(_('Full PMA reinitializations'), counters.full_reinitializations),
+-			row(_('Discovery Gates received'), counters.discovery_gates),
+-			row(_('Register Request commands submitted'), counters.register_requests),
+-			row(_('Register messages received'), counters.register_messages),
+-			row(_('Register ACKs transmitted'), counters.register_acks),
+-			row(_('Register NACKs'), counters.register_nacks),
+-			row(_('MPCP timeouts'), counters.mpcp_timeouts),
+-			row(_('MAC error conditions'), counters.mac_errors)
++			row(_('上次启动错误'), line.last_start_error),
++			row(_('PCS 配置'), line.pcs_profile_valid ? line.pcs_profile : _('未配置')),
++			row(_('接收器激活次数'), counters.rx_start_count),
++			row(_('PCS 同步丢失次数'), counters.sync_losses),
++			row(_('PCS 恢复尝试次数'), counters.recoveries),
++			row(_('PMA 完全重初始化次数'), counters.full_reinitializations),
++			row(_('收到 Discovery Gate 次数'), counters.discovery_gates),
++			row(_('已提交注册请求次数'), counters.register_requests),
++			row(_('收到注册消息次数'), counters.register_messages),
++			row(_('已发送注册 ACK 次数'), counters.register_acks),
++			row(_('注册 NACK 次数'), counters.register_nacks),
++			row(_('MPCP 超时次数'), counters.mpcp_timeouts),
++			row(_('MAC 错误次数'), counters.mac_errors)
+ 		];
+ 	} else {
+ 		main.push(
+-			row(_('PHY ready'), displayBoolean(line.phy_ready)),
+-			row(mode.shown === 'gpon' ? _('GTC state') : _('XGTC state'),
++			row(_('PHY 就绪'), displayBoolean(line.phy_ready)),
++			row(mode.shown === 'gpon' ? _('GTC 状态') : _('XGTC 状态'),
+ 				displaySync(line.xgtc_sync)),
+-			row(_('ONU state'), displayOnuState(registration.onu_state)),
+-			row(_('ONU-ID'), registration.onu_id_valid === true ? registration.onu_id : _('Not assigned')),
+-			row(_('Kernel data path configured'), displayBoolean(datapath.data_path_configured)),
+-			row(_('Service ready'), displayBoolean(datapath.service_ready)),
+-			row(_('Upstream burst transmitter ready'), displayBoolean(registration.upstream_tx_armed))
++			row(_('ONU 状态'), displayOnuState(registration.onu_state)),
++			row(_('ONU-ID'), registration.onu_id_valid === true ? registration.onu_id : _('未分配')),
++			row(_('内核数据通路已配置'), displayBoolean(datapath.data_path_configured)),
++			row(_('业务就绪'), displayBoolean(datapath.service_ready)),
++			row(_('上行突发发送就绪'), displayBoolean(registration.upstream_tx_armed))
+ 		);
+ 		details = [
+-			row(_('Last start error'), line.last_start_error),
+-			row(_('Receiver activation count'), counters.rx_start_count),
+-			row(_('Line synchronization losses'), counters.sync_losses),
+-			row(_('Receiver recovery attempts'), counters.recoveries),
+-			row(_('Full PMA reinitializations'), counters.full_reinitializations),
+-			row(_('Downstream transport frames'), counters.xgtc_rx),
+-			row(_('Downstream PLOAMd received'), counters.ploamd_rx),
+-			row(_('Downstream GEM frames'), counters.xgem_rx),
+-			row(_('Upstream bursts transmitted'), counters.upstream_bursts_tx),
+-			row(_('Upstream PLOAMu transmitted'), counters.ploamu_tx),
+-			row(_('Upstream GEM frames'), counters.xgem_tx)
++			row(_('上次启动错误'), line.last_start_error),
++			row(_('接收器激活次数'), counters.rx_start_count),
++			row(_('线路同步丢失次数'), counters.sync_losses),
++			row(_('接收器恢复尝试次数'), counters.recoveries),
++			row(_('PMA 完全重初始化次数'), counters.full_reinitializations),
++			row(_('下行传输帧'), counters.xgtc_rx),
++			row(_('收到下行 PLOAMd'), counters.ploamd_rx),
++			row(_('下行 GEM 帧'), counters.xgem_rx),
++			row(_('已发送上行突发'), counters.upstream_bursts_tx),
++			row(_('已发送上行 PLOAMu'), counters.ploamu_tx),
++			row(_('上行 GEM 帧'), counters.xgem_tx)
+ 		];
+ 	}
+ 	details.push(
+-		row(_('Calibration state'), ({
+-			ready: _('Loaded'), missing: _('Missing'), invalid: _('Invalid format'),
+-			'not-required': _('Not required'), unknown: _('Unknown')
+-		})[frontend.calibration] || _('Unknown')),
+-		row(_('Frontend TX gate enabled'), frontend.error ?
+-			_('Read failed') : displayBoolean(frontend.tx_gate_enabled))
++		row(_('校准状态'), ({
++			ready: _('已加载'), missing: _('缺失'), invalid: _('格式无效'),
++			'not-required': _('不需要'), unknown: _('未知')
++		})[frontend.calibration] || _('未知')),
++		row(_('发送门控已使能'), frontend.error ?
++			_('读取失败') : displayBoolean(frontend.tx_gate_enabled))
+ 	);
+ 
+ 	return { mode: mode.shown, nodes: [
+ 		statusTable(title, main),
+-		detailsTable(isEponMode(mode.shown) ? _('EPON line counters and diagnostics') :
+-			_('ITU-T PON counters and diagnostics'), details, item.section['.name'])
++		detailsTable(isEponMode(mode.shown) ? _('EPON 线路计数器与诊断') :
++			_('ITU-T PON 计数器与诊断'), details, item.section['.name'])
+ 	] };
+ }
+ 
++function renderIdentity(data) {
++	var line = data.lines[0];
++
++	if (!line || line.error)
++		return null;
++
++	var xpon = line.section || {};
++	var proto = (data.oam[0] && data.oam[0].section) || (data.omci[0] && data.omci[0].section) || {};
++	var rows = [
++		row(_('设备序列号'), xpon.serial_number || _('未配置')),
++		row(_('厂商 ID'), proto.vendor_id || _('未知')),
++		row(_('设备型号'), proto.model || _('未知')),
++		row(_('设备 ID'), proto.equipment_id || _('未知')),
++		row(_('硬件版本'), proto.hardware_version || _('未知')),
++		row(_('软件版本'), proto.software_version || _('未知')),
++		row(_('固件版本'), proto.firmware_version || _('未知')),
++		row(_('芯片 ID'), proto.chipset_id || _('未知')),
++		row(_('LOID（认证账号）'), proto.loid || _('未配置')),
++		row(_('支持的下联 GE 口'), proto.ge_ports || _('未知'))
++	];
++
++	return statusTable(_('设备身份 / OLT 认证信息'), rows);
++}
++
+ function renderOmci(item) {
+ 	var values = item.values;
+-	var title = _('OMCI: %s (%s)').format(item.section['.name'], item.section.device || '-');
++	var title = _('OMCI：%s (%s)').format(item.section['.name'], item.section.device || '-');
+ 
+ 	if (item.error)
+-		return statusTable(title, [ row(_('Error'), item.error) ]);
++		return statusTable(title, [ row(_('错误'), item.error) ]);
+ 	return statusTable(title, [
+-		row(_('OMCI channel online'), displayBoolean(values.channel_available)),
+-		row(_('LOID configured locally'), displayBoolean(values.loid_configured)),
+-		row(_('LOID authentication'), displayAuthentication(values.authentication_meaning)),
+-		row(_('OLT vendor ID'), values.olt_vendor_id),
+-		row(_('OLT equipment ID'), values.olt_equipment_id),
+-		row(_('OLT version'), values.olt_version),
+-		row(_('Data path state'), displayBackendState(values.backend_state)),
+-		row(_('Active Alloc-ID'), values.active_alloc_id),
+-		row(_('Active GEM-ID'), values.active_gem_id),
+-		row(_('OMCI VLAN IDs'), displayOmciVlanIds(values)),
+-		row(_('Multicast downstream VLAN IDs'), displayMulticastVlanIds(values)),
+-		row(_('IGMP upstream tag action'), displayIgmpTagControl(values)),
+-		row(_('IGMP upstream VLAN IDs'), displayIgmpUpstreamVlanIds(values)),
+-		row(_('OLT broadcast keys'), displayBroadcastKeys(values)),
+-		row(_('Received OMCI messages'), values.rx_messages),
+-		row(_('OMCI parse errors'), values.parse_errors)
++		row(_('OMCI 通道在线'), displayBoolean(values.channel_available)),
++		row(_('本地已配置 LOID'), displayBoolean(values.loid_configured)),
++		row(_('LOID 认证'), displayAuthentication(values.authentication_meaning)),
++		row(_('OLT 厂商 ID'), values.olt_vendor_id),
++		row(_('OLT 设备 ID'), values.olt_equipment_id),
++		row(_('OLT 版本'), values.olt_version),
++		row(_('数据通路状态'), displayBackendState(values.backend_state)),
++		row(_('当前 Alloc-ID'), values.active_alloc_id),
++		row(_('当前 GEM-ID'), values.active_gem_id),
++		row(_('OMCI VLAN ID'), displayOmciVlanIds(values)),
++		row(_('组播下行 VLAN ID'), displayMulticastVlanIds(values)),
++		row(_('IGMP 上行标签动作'), displayIgmpTagControl(values)),
++		row(_('IGMP 上行 VLAN ID'), displayIgmpUpstreamVlanIds(values)),
++		row(_('OLT 广播密钥'), displayBroadcastKeys(values)),
++		row(_('收到 OMCI 消息数'), values.rx_messages),
++		row(_('OMCI 解析错误数'), values.parse_errors)
+ 	]);
+ }
+ 
+ function renderOam(item) {
+ 	var values = item.values;
+-	var title = _('EPON OAM: %s (%s)').format(item.section['.name'], item.section.device || '-');
++	var title = _('EPON OAM：%s (%s)').format(item.section['.name'], item.section.device || '-');
++	var section = item.section || {};
+ 	var rows;
+ 
+ 	if (item.error)
+-		return statusTable(title, [ row(_('Error'), item.error) ]);
++		return statusTable(title, [ row(_('错误'), item.error) ]);
+ 	rows = [
+-		row(_('LLID OAM channel online'), displayBoolean(values.channel_available)),
+-		row(_('IEEE OAM discovery completed'),
+-			displayBoolean(values.ieee_discovery_completed)),
+-		row(_('Configured OAM profile'), values.operator === 'ctc' ?
++		row(_('LLID OAM 通道在线'), displayBoolean(values.channel_available)),
++		row(_('IEEE OAM 发现已完成'), displayBoolean(values.ieee_discovery_completed)),
++		row(_('配置的 OAM 协议'), values.operator === 'ctc' ?
+ 			_('IEEE 802.3ah + CTC') : _('IEEE 802.3ah'))
+ 	];
+ 	if (values.operator === 'ctc') {
+ 		rows.push(
+-			row(_('CTC discovery'), displayCtcDiscovery(values.ctc_discovery_state)),
+-			row(_('CTC version'), values.ctc_version == null ?
+-				_('Not negotiated') : '0x' + Number(values.ctc_version).toString(16)),
+-			row(_('LOID configured locally'), displayBoolean(values.loid_configured)),
+-			row(_('LOID authentication'), displayAuthentication(values.authentication_status)),
+-			row(_('CTC VLAN mode'), displayVlanMode(values.vlan_mode)),
+-			row(_('CTC VLAN IDs'), displayVlanIds(values))
++			row(_('CTC 发现状态'), displayCtcDiscovery(values.ctc_discovery_state)),
++			row(_('CTC 版本'), values.ctc_version == null ?
++				_('未协商') : '0x' + Number(values.ctc_version).toString(16)),
++			row(_('本地已配置 LOID'), displayBoolean(values.loid_configured)),
++			row(_('LOID 认证'), displayAuthentication(values.authentication_status)),
++			row(_('CTC VLAN 模式'), displayVlanMode(values.vlan_mode)),
++			row(_('CTC VLAN ID'), displayVlanIds(values))
+ 		);
++		if (section.ctc_oui)
++			rows.push(row(_('CTC OUI'), section.ctc_oui));
++		if (section.ctc_versions)
++			rows.push(row(_('支持的 CTC 版本'), section.ctc_versions));
+ 	}
+ 	rows.push(
+-		row(_('Received OAM messages'), values.rx_messages),
+-		row(_('OAM parse errors'), values.parse_errors)
++		row(_('收到 OAM 消息数'), values.rx_messages),
++		row(_('发送 OAM 消息数'), values.tx_messages),
++		row(_('收到信息类 OAMPDU'), values.information_rx),
++		row(_('收到事件类 OAMPDU'), values.event_rx),
++		row(_('收到组织专用 OAMPDU'), values.organization_rx),
++		row(_('OAM 事件序号'), values.event_sequence),
++		row(_('OAM 解析错误数'), values.parse_errors)
+ 	);
+ 	return statusTable(title, rows);
+ }
+ 
++function renderNetwork(info) {
++	if (!info)
++		return null;
++
++	var rows = [
++		row(_('WAN 接口'), info.wan_dev || _('未知')),
++		row(_('业务 VLAN'), info.vlan ? ('VLAN ' + info.vlan) : _('无（未做 VLAN 封装）')),
++		row(_('WAN 协议'), info.wan_proto || _('未知')),
++		row(_('WAN IP 地址'), info.ip || _('未获取')),
++		row(_('接口状态'), info.up === 'true' ? _('已连接') : _('未连接')),
++		row(_('数据通路（业务流映射）'), info.datapath_configured === '1' ?
++			_('已配置') : _('未配置')),
++		row(_('下行流量'), humanBytes(info.rx)),
++		row(_('上行流量'), humanBytes(info.tx))
++	];
++
++	return statusTable(_('业务信息（VLAN / 业务流）'), rows);
++}
++
+ function renderStatus(data) {
+ 	var nodes = [];
+ 	var activeModes = {};
+ 
++	var identity = renderIdentity(data);
++	if (identity)
++		nodes.push(identity);
++
+ 	data.lines.forEach(function(item) {
+ 		var rendered = renderLine(item);
+ 
+@@ -470,8 +546,12 @@ function renderStatus(data) {
+ 			nodes.push(renderOam(item));
+ 	});
+ 
++	var net = renderNetwork(data.network);
++	if (net)
++		nodes.push(net);
++
+ 	if (nodes.length === 0)
+-		nodes.push(E('p', {}, _('No PON instances are configured.')));
++		nodes.push(E('p', {}, _('未配置 PON 实例。')));
+ 	return nodes;
+ }
+ 
+@@ -483,7 +563,7 @@ return view.extend({
+ 	render: function(data) {
+ 		var container = E('div', { 'id': 'pon-status' }, renderStatus(data));
+ 		var root = E('div', { 'class': 'cbi-map' }, [
+-			E('h2', {}, _('PON status')), container
++			E('h2', {}, _('PON 状态')), container
+ 		]);
+ 
+ 		poll.add(function() {
+diff --git a/luci-app-pon/htdocs/luci-static/resources/view/status/include/10_system.js b/luci-app-pon/htdocs/luci-static/resources/view/status/include/10_system.js
+new file mode 100644
+index 0000000..51e2b47
+--- /dev/null
++++ b/luci-app-pon/htdocs/luci-static/resources/view/status/include/10_system.js
+@@ -0,0 +1,79 @@
++'use strict';
++'require baseclass';
++'require fs';
++'require rpc';
++'require uci';
++
++var callGetUnixtime = rpc.declare({ object: 'luci', method: 'getUnixtime', expect: { result: 0 } });
++var callLuciVersion = rpc.declare({ object: 'luci', method: 'getVersion' });
++var callSystemBoard = rpc.declare({ object: 'system', method: 'board' });
++var callSystemInfo = rpc.declare({ object: 'system', method: 'info' });
++var callCPUBench = rpc.declare({ object: 'luci', method: 'getCPUBench' });
++var callCPUInfo = rpc.declare({ object: 'luci', method: 'getCPUInfo' });
++var callCPUUsage = rpc.declare({ object: 'luci', method: 'getCPUUsage' });
++var callTempInfo = rpc.declare({ object: 'luci', method: 'getTempInfo' });
++
++function txt(s) { return (s == null || s === '' || s === '?') ? '—' : s; }
++
++function kv(label, value) {
++	return E('div', { 'style': 'display:flex;justify-content:space-between;align-items:baseline;padding:2px 0' }, [
++		E('span', { 'style': 'color:#888;font-size:12px' }, [ label ]),
++		E('span', { 'style': 'font-size:12px;text-align:right' }, [ value ])
++	]);
++}
++
++return baseclass.extend({
++	title: _('系统信息'),
++
++	load: function() {
++		return Promise.all([
++			L.resolveDefault(callSystemBoard(), {}),
++			L.resolveDefault(callSystemInfo(), {}),
++			L.resolveDefault(callCPUBench(), {}),
++			L.resolveDefault(callCPUInfo(), {}),
++			L.resolveDefault(callCPUUsage(), {}),
++			L.resolveDefault(callTempInfo(), {}),
++			L.resolveDefault(callLuciVersion(), { revision: _('unknown version'), branch: 'LuCI' }),
++			L.resolveDefault(callGetUnixtime(), 0),
++			uci.load('system')
++		]);
++	},
++
++	render: function(data) {
++		var boardinfo = data[0], systeminfo = data[1], cpubench = data[2],
++		    cpuinfo = data[3], cpuusage = data[4], tempinfo = data[5],
++		    luciversion = data[6], unixtime = data[7];
++
++		luciversion = luciversion.branch + ' ' + luciversion.revision;
++
++		var datestr = null;
++		if (unixtime) {
++			var date = new Date(unixtime * 1000);
++			var zn = (uci.get('system', '@system[0]', 'zonename') || 'UTC').replaceAll(' ', '_');
++			var ts = uci.get('system', '@system[0]', 'clock_timestyle') || 0;
++			var hc = uci.get('system', '@system[0]', 'clock_hourcycle') || 0;
++
++			datestr = new Intl.DateTimeFormat(undefined, {
++				dateStyle: 'medium',
++				timeStyle: (ts == 0) ? 'long' : 'full',
++				hourCycle: (hc == 0) ? undefined : hc,
++				timeZone: zn
++			}).format(date);
++		}
++
++		var rows = [
++			kv(_('主机名'), txt(boardinfo.hostname)),
++			kv(_('型号'), txt(boardinfo.model)),
++			kv(_('固件版本'), txt((L.isObject(boardinfo.release) ? boardinfo.release.description : '') || luciversion)),
++			kv(_('内核版本'), txt(boardinfo.kernel)),
++			kv(_('本地时间'), txt(datestr)),
++			kv(_('运行时间'), systeminfo.uptime ? '%t'.format(systeminfo.uptime) : '—'),
++			kv(_('CPU 使用率'), txt(cpuusage.cpuusage) + '%')
++		];
++
++		if (tempinfo.tempinfo)
++			rows.splice(6, 0, kv(_('温度'), txt(tempinfo.tempinfo)));
++
++		return E('div', { 'style': 'padding:10px 12px' }, rows);
++	}
++});
+diff --git a/luci-app-pon/htdocs/luci-static/resources/view/status/include/20_memory.js b/luci-app-pon/htdocs/luci-static/resources/view/status/include/20_memory.js
+new file mode 100644
+index 0000000..794614a
+--- /dev/null
++++ b/luci-app-pon/htdocs/luci-static/resources/view/status/include/20_memory.js
+@@ -0,0 +1,56 @@
++'use strict';
++'require baseclass';
++'require rpc';
++
++var callSystemInfo = rpc.declare({ object: 'system', method: 'info' });
++
++function humanBytes(n) {
++	n = Number(n);
++	if (isNaN(n) || n <= 0) return '—';
++	var u = [ 'B', 'KB', 'MB', 'GB', 'TB' ], i = 0;
++	while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
++	return (i === 0 ? Math.round(n) : n.toFixed(1)) + ' ' + u[i];
++}
++
++function kv(label, value) {
++	return E('div', { 'style': 'display:flex;justify-content:space-between;align-items:baseline;padding:2px 0' }, [
++		E('span', { 'style': 'color:#888;font-size:12px' }, [ label ]),
++		E('span', { 'style': 'font-size:12px;text-align:right' }, [ value ])
++	]);
++}
++
++function usageBar(used, total) {
++	var pct = total > 0 ? Math.min(100, Math.round(used / total * 100)) : 0;
++	var color = pct > 90 ? '#e74c3c' : (pct > 70 ? '#f39c12' : '#27ae60');
++	return E('div', { 'style': 'background:rgba(127,127,127,0.16);border-radius:5px;height:7px;overflow:hidden;margin-top:5px' }, [
++		E('div', { 'style': 'width:' + pct + '%;height:100%;background:' + color + ';border-radius:5px' })
++	]);
++}
++
++return baseclass.extend({
++	title: _('内存'),
++
++	load: function() {
++		return L.resolveDefault(callSystemInfo(), {});
++	},
++
++	render: function(systeminfo) {
++		var mem = L.isObject(systeminfo.memory) ? systeminfo.memory : {};
++		var total = mem.total || 0;
++		var used = (mem.total && mem.free) ? (mem.total - mem.free) : 0;
++		var available = mem.available || (total && mem.free && mem.buffered ? mem.free + mem.buffered : 0);
++
++		var rows = [
++			kv(_('总量'), humanBytes(total)),
++			kv(_('已用'), humanBytes(used)),
++			kv(_('可用'), humanBytes(available))
++		];
++
++		rows.push(usageBar(used, total));
++		rows.push(E('div', { 'style': 'font-size:11px;color:#888;margin-top:3px' }, [
++			'已使用 ' + (total > 0 ? Math.round(used / total * 100) : 0) + '%'
++		]));
++
++		return E('div', { 'style': 'padding:10px 12px' }, rows);
++	}
++});
+diff --git a/luci-app-pon/htdocs/luci-static/resources/view/status/include/25_storage.js b/luci-app-pon/htdocs/luci-static/resources/view/status/include/25_storage.js
+new file mode 100644
+index 0000000..0b0f1e9
+--- /dev/null
++++ b/luci-app-pon/htdocs/luci-static/resources/view/status/include/25_storage.js
+@@ -0,0 +1,70 @@
++'use strict';
++'require baseclass';
++'require rpc';
++
++var callSystemInfo = rpc.declare({ object: 'system', method: 'info' });
++var callMountPoints = rpc.declare({ object: 'luci', method: 'getMountPoints', expect: { result: [] } });
++
++var MountSkipList = [ '/rom', '/tmp', '/dev', '/overlay', '/' ];
++
++function humanBytes(n) {
++	n = Number(n);
++	if (isNaN(n) || n <= 0) return '—';
++	var u = [ 'B', 'KB', 'MB', 'GB', 'TB' ], i = 0;
++	while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
++	return (i === 0 ? Math.round(n) : n.toFixed(1)) + ' ' + u[i];
++}
++
++function kv(label, value) {
++	return E('div', { 'style': 'display:flex;justify-content:space-between;align-items:baseline;padding:2px 0' }, [
++		E('span', { 'style': 'color:#888;font-size:12px' }, [ label ]),
++		E('span', { 'style': 'font-size:12px;text-align:right' }, [ value ])
++	]);
++}
++
++function usageBar(used, total) {
++	var pct = total > 0 ? Math.min(100, Math.round(used / total * 100)) : 0;
++	var color = pct > 90 ? '#e74c3c' : (pct > 70 ? '#f39c12' : '#27ae60');
++	return E('div', { 'style': 'background:rgba(127,127,127,0.16);border-radius:5px;height:7px;overflow:hidden;margin-top:5px' }, [
++		E('div', { 'style': 'width:' + pct + '%;height:100%;background:' + color + ';border-radius:5px' })
++	]);
++}
++
++function storageRow(label, used, size) {
++	return E('div', { 'style': 'padding:3px 0' }, [
++		kv(label, humanBytes(used) + ' / ' + humanBytes(size)),
++		usageBar(used, size)
++	]);
++}
++
++return baseclass.extend({
++	title: _('存储'),
++
++	load: function() {
++		return Promise.all([
++			L.resolveDefault(callSystemInfo(), {}),
++			L.resolveDefault(callMountPoints(), [])
++		]);
++	},
++
++	render: function(data) {
++		var systeminfo = data[0], mounts = data[1];
++		var root = L.isObject(systeminfo.root) ? systeminfo.root : {};
++		var tmp = L.isObject(systeminfo.tmp) ? systeminfo.tmp : {};
++
++		var nodes = [];
++
++		nodes.push(storageRow(_('Flash 空间'), root.used * 1024, root.total * 1024));
++		nodes.push(storageRow(_('临时空间'), tmp.used * 1024, tmp.total * 1024));
++
++		for (var i = 0; i < mounts.length; i++) {
++			var entry = mounts[i];
++			if (MountSkipList.indexOf(entry.mount) >= 0)
++				continue;
++			nodes.push(storageRow(entry.device + ' (' + entry.mount + ')',
++				entry.size - entry.free, entry.size));
++		}
++
++		return E('div', { 'style': 'padding:10px 12px' }, nodes);
++	}
++});
+diff --git a/luci-app-pon/htdocs/luci-static/resources/view/status/include/26_pon.js b/luci-app-pon/htdocs/luci-static/resources/view/status/include/26_pon.js
+index 85ed184..5477a67 100644
+--- a/luci-app-pon/htdocs/luci-static/resources/view/status/include/26_pon.js
++++ b/luci-app-pon/htdocs/luci-static/resources/view/status/include/26_pon.js
+@@ -6,64 +6,82 @@
+ 'require uci';
+ 
+ 
+-function modeLabel(mode) {
+-	switch (mode) {
+-	case 'gpon': return _('GPON');
+-	case 'xgpon': return _('XG-PON');
+-	case 'xgspon': return _('XGS-PON');
+-	case 'epon-1g': return _('EPON 1G/1G');
+-	case 'epon-10g-1g': return _('10G-EPON 10G/1G');
+-	case 'epon-10g-10g': return _('10G-EPON 10G/10G');
+-	case 'none': return _('Not active');
+-	default: return mode || _('Not active');
++function displayLifecycle(value) {
++	switch (value) {
++	case 'stopped': return _('已停止');
++	case 'wait-optical-signal': return _('等待光信号');
++	case 'pma-configured': return _('PMA 已配置');
++	case 'wait-line-sync': return _('等待线路同步');
++	case 'protocol-activating': return _('协议激活中');
++	case 'operational': return _('正常工作');
++	case 'error': return _('异常');
++	default: return value || _('未知');
+ 	}
+ }
+ 
+-function lineModeLabel(item) {
+-	var line = item.line || {};
+-	var configured = line.configured_mode || item.section.mode || '';
+-	var active = line.active_mode === 'none' ? '' : line.active_mode;
+-
+-	return modeLabel(active || configured);
+-}
+-
+-function displayLifecycle(value) {
++function displayOnuState(value) {
+ 	switch (value) {
+-	case 'stopped': return _('Stopped');
+-	case 'wait-optical-signal': return _('Waiting for optical signal');
+-	case 'pma-configured': return _('PMA configured');
+-	case 'wait-line-sync': return _('Waiting for line synchronization');
+-	case 'protocol-activating': return _('Protocol activation in progress');
+-	case 'operational': return _('Operational');
+-	case 'error': return _('Error');
+-	default: return value || _('Unknown');
++	case 'O1': return _('O1 — 初始');
++	case 'O2_3': return _('O2-3 — 序列号');
++	case 'O4': return _('O4 — 测距');
++	case 'O5': return _('O5 — 运行');
++	case 'O7': return _('O7 — 紧急停止');
++	default: return value || _('未知');
+ 	}
+ }
+ 
+-function displayOnuState(value) {
++function displayMpcpState(value) {
+ 	switch (value) {
+-	case 'O1': return _('O1 — Initial');
+-	case 'O2_3': return _('O2-3 — Serial number');
+-	case 'O4': return _('O4 — Ranging');
+-	case 'O5': return _('O5 — Operation');
+-	case 'O7': return _('O7 — Emergency stop');
+-	default: return value || _('Unknown');
++	case 'wait': return _('等待发现');
++	case 'registering': return _('等待 Discovery Gate');
++	case 'register-request': return _('已发送注册请求');
++	case 'register-pending': return _('已收到注册，等待 ACK');
++	case 'registered': return _('已注册');
++	case 'denied': return _('注册被拒绝');
++	default: return value || _('未知');
+ 	}
+ }
+ 
+-function displayMetric(frontend, field, unit) {
++function displayRegistration(item) {
++	var line = item.line || {};
++	var registration = item.registration || {};
++	var mode = line.active_mode || line.configured_mode || item.section.mode || '';
++
++	if (mode.indexOf('epon-') === 0)
++		return displayMpcpState(registration.mpcp_state);
++	return displayOnuState(registration.onu_state);
++}
++
++function displayMetric(frontend, field, digits) {
+ 	if (frontend.error)
+-		return _('Read failed');
++		return '—';
+ 	if (!Object.prototype.hasOwnProperty.call(frontend, field))
+-		return _('Not supported');
+-	return Number(frontend[field]).toFixed(2) + ' ' + unit;
++		return '—';
++	return Number(frontend[field]).toFixed(digits != null ? digits : 2);
++}
++
++function kv(label, value) {
++	return E('div', { 'style': 'display:flex;justify-content:space-between;align-items:baseline;padding:3px 0' }, [
++		E('span', { 'style': 'color:#888;font-size:13px' }, [ label ]),
++		E('span', { 'style': 'font-size:13px;text-align:right;font-weight:600' }, [ value ])
++	]);
++}
++
++function metric(label, value, unit) {
++	return E('div', { 'style': 'background:rgba(127,127,127,0.06);border-radius:8px;padding:10px;box-sizing:border-box' }, [
++		E('div', { 'style': 'color:#888;font-size:12px;margin-bottom:5px' }, [ label ]),
++		E('div', { 'style': 'font-size:18px;font-weight:600' }, [
++			value,
++			E('span', { 'style': 'font-size:12px;color:#888;font-weight:400;margin-left:3px' }, [ unit ])
++		])
++	]);
+ }
+ 
+ function loadLine(section) {
+ 	var device = section.device || '';
+ 
+ 	if (!device)
+-		return Promise.resolve({ section: section, error: _('No device configured') });
++		return Promise.resolve({ section: section, error: _('未配置设备') });
+ 
+ 	return L.resolveDefault(fs.exec_direct('/usr/sbin/ponctl',
+ 		[ '--device', device, 'status', '--json' ]), null).then(function(output) {
+@@ -76,7 +94,7 @@ function loadLine(section) {
+ 		}
+ 		catch (e) {
+ 			return { section: section,
+-				error: output == null ? _('Device unavailable') : _('Invalid status response') };
++				error: output == null ? _('设备不可用') : _('无效的状态响应') };
+ 		}
+ 
+ 		return { section: section,
+@@ -87,7 +105,7 @@ function loadLine(section) {
+ }
+ 
+ return baseclass.extend({
+-	title: _('Optical module'),
++	title: _('光模块'),
+ 
+ 	load: function() {
+ 		return uci.load('pon').then(function() {
+@@ -103,29 +121,22 @@ return baseclass.extend({
+ 		if (!usable.length)
+ 			return null;
+ 
+-		var multi = usable.length > 1;
+-		var table = E('table', { 'class': 'table' });
++		var nodes = [];
+ 
+ 		usable.forEach(function(item) {
+ 			var frontend = item.frontend;
+ 
+-			function addRow(text, value) {
+-				table.appendChild(E('tr', { 'class': 'tr' }, [
+-					E('td', { 'class': 'td left', 'width': '33%' }, [
+-						multi ? '%s — %s'.format(item.section['.name'], text) : text
+-					]),
+-					E('td', { 'class': 'td left' }, [ value ])
+-				]));
+-			}
+-
+-			addRow(_('Line mode'), lineModeLabel(item));
+-			addRow(_('Line state'), displayLifecycle(item.line.lifecycle));
+-			addRow(_('ONU state'), displayOnuState(item.registration.onu_state));
+-			addRow(_('Receive optical power'), displayMetric(frontend, 'rx_power_dbm', 'dBm'));
+-			addRow(_('Transmit optical power'), displayMetric(frontend, 'tx_power_dbm', 'dBm'));
+-			addRow(_('Optical frontend temperature'), displayMetric(frontend, 'temperature_celsius', '°C'));
++			nodes.push(E('div', { 'style': 'padding:2px 0' }, [
++				kv(_('线路状态'), displayLifecycle(item.line.lifecycle)),
++				kv(_('注册状态'), displayRegistration(item))
++			]));
++
++			nodes.push(E('div', { 'style': 'display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:6px' }, [
++				metric(_('接收光功率'), displayMetric(frontend, 'rx_power_dbm', 2), 'dBm'),
++				metric(_('发送光功率'), displayMetric(frontend, 'tx_power_dbm', 2), 'dBm')
++			]));
+ 		});
+ 
+-		return table;
++		return E('div', { 'style': 'padding:12px 14px' }, nodes);
+ 	}
+-});
+\ No newline at end of file
++});
+diff --git a/luci-app-pon/htdocs/luci-static/resources/view/status/include/27_econet.js b/luci-app-pon/htdocs/luci-static/resources/view/status/include/27_econet.js
+new file mode 100644
+index 0000000..5c3525f
+--- /dev/null
++++ b/luci-app-pon/htdocs/luci-static/resources/view/status/include/27_econet.js
+@@ -0,0 +1,329 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// ECONET EN7581 设备总览：状态横幅 / 指示灯 / 无线 / PON / WAN / LAN / 端口 / 快速入口
++
++'use strict';
++'require baseclass';
++'require fs';
++
++var GREEN = '#27ae60', RED = '#e74c3c', AMBER = '#f39c12', BLUE = '#2980b9', GREY = '#95a5a6';
++
++function txt(s) { return (s == null || s === '' || s === 'n/a' || s === 'none') ? '—' : s; }
++function num(s) { var n = parseFloat(s); return isNaN(n) ? '—' : (Math.round(n * 100) / 100); }
++
++function humanBytes(n) {
++	n = Number(n);
++	if (isNaN(n) || n <= 0) return '—';
++	var u = [ 'B', 'KB', 'MB', 'GB', 'TB' ], i = 0;
++	while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
++	return (i === 0 ? Math.round(n) : n.toFixed(1)) + ' ' + u[i];
++}
++
++function uptimeStr(s) {
++	var n = Number(s);
++	if (isNaN(n) || n < 0) return '—';
++	var d = Math.floor(n / 86400), h = Math.floor((n % 86400) / 3600), m = Math.floor((n % 3600) / 60);
++	if (d > 0) return d + ' 天 ' + h + ' 小时';
++	if (h > 0) return h + ' 小时 ' + m + ' 分';
++	if (m > 0) return m + ' 分';
++	return n + ' 秒';
++}
++
++function protoLabel(p) {
++	switch (p) {
++	case 'pppoe': return 'PPPoE 拨号';
++	case 'dhcp': return 'DHCP 自动获取';
++	case 'static': return '静态 IP';
++	case 'none': return '未配置';
++	default: return txt(p);
++	}
++}
++
++function dot(color, dim) {
++	return E('span', { 'style': 'display:inline-block;width:10px;height:10px;border-radius:50%;'
++		+ 'background:' + (dim ? GREY : color) + ';vertical-align:middle;margin-right:8px;'
++		+ (dim ? 'box-shadow:inset 0 0 0 2px rgba(0,0,0,0.15)' : '') });
++}
++
++/* 跳转到某个 admin 页面的「配置 →」链接 */
++function cfgUrl(parts) {
++	try { return L.url.apply(L, parts); }
++	catch (e) { return 'admin/' + parts.join('/'); }
++}
++
++function cfgLink(parts, label) {
++	return E('a', {
++		'href': cfgUrl(parts),
++		'style': 'font-size:12px;font-weight:500;color:' + BLUE + ';text-decoration:none;'
++			+ 'background:rgba(41,128,185,0.10);padding:3px 10px;border-radius:12px'
++	}, [ label || '配置 →' ]);
++}
++
++function card(title, children, hint, linkParts) {
++	var head = E('div', { 'style': 'display:flex;align-items:center;justify-content:space-between;margin-bottom:8px' }, [
++		E('div', { 'style': 'font-weight:600;font-size:14px' }, [ title ])
++	]);
++	if (hint) head.firstChild.appendChild(E('span', { 'style': 'color:' + GREY + ';font-weight:400;font-size:12px;margin-left:8px' }, [ hint ]));
++	if (linkParts) head.appendChild(cfgLink(linkParts));
++	return E('div', {
++		'style': 'background:rgba(127,127,127,0.06);border:1px solid rgba(127,127,127,0.18);'
++			+ 'border-radius:10px;padding:12px 14px;box-sizing:border-box'
++	}, [ head ].concat(children));
++}
++
++function grid(children) {
++	return E('div', {
++		'style': 'display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;margin-top:12px'
++	}, children);
++}
++
++function kv(label, value, sub) {
++	var row = E('div', { 'style': 'display:flex;justify-content:space-between;align-items:baseline;padding:3px 0' }, [
++		E('span', { 'style': 'color:#888;font-size:13px' }, [ label ]),
++		E('span', { 'style': 'font-size:13px;text-align:right' }, [ (typeof value === 'string') ? value : value ])
++	]);
++	if (sub) row.firstChild.appendChild(E('span', { 'style': 'color:' + GREY + ';font-size:11px;margin-left:6px' }, [ sub ]));
++	return row;
++}
++
++function colored(s, ok, warn) {
++	var c = GREY;
++	if (ok === true) c = GREEN;
++	else if (ok === false) c = warn ? AMBER : RED;
++	return E('span', { 'style': 'color:' + c + ';font-weight:600' }, [ s ]);
++}
++
++function banner(d) {
++	var pon = d.pon || {}, wan = d.wan || {};
++	var ponOk = pon.optical === 'true' && pon.lifecycle === 'operational';
++	var wanOk = wan.up === 'true' && !!wan.ip;
++	var ponMsg = ponOk ? '光线路已正常工作，LLID 已注册' :
++		(pon.optical === 'true' ? '光信号已检测，线路同步/注册中' : '未检测到光信号');
++	var wanMsg = wanOk ? ('外网已连通 ' + wan.ip) : '外网尚未获取 IP';
++	var bcolor = ponOk && wanOk ? GREEN : (ponOk || wanOk ? AMBER : RED);
++	return E('div', { 'style': 'border-left:5px solid ' + bcolor + ';background:' + bcolor + '1a;'
++		+ 'padding:12px 16px;border-radius:8px;line-height:1.7;margin-bottom:4px' }, [
++		E('div', { 'style': 'color:' + bcolor + ';font-weight:600;font-size:14px' }, [ 'PON：' + ponMsg ]),
++		E('div', { 'style': 'color:' + (wanOk ? GREEN : RED) + ';font-size:13px;margin-top:2px' }, [ 'WAN：' + wanMsg ])
++	]);
++}
++
++function ledCard(d) {
++	var L = d.leds || {};
++	var items = [
++		[ 'power', '电源', false ],
++		[ 'pon', 'PON 注册', false ],
++		[ 'online', 'Internet 在线', false ],
++		[ 'wlan', '无线 WLAN', false ],
++		[ 'los', '光丢失 LOS', true ]
++	];
++	var rows = [];
++	items.forEach(function(it) {
++		var on = L[it[0]] === '1';
++		var isLos = it[2];
++		var color, text;
++		if (isLos) { color = on ? RED : GREEN; text = on ? '光丢失' : '正常'; }
++		else { color = on ? GREEN : GREY; text = on ? '亮' : '灭'; }
++		rows.push(E('div', { 'style': 'display:flex;align-items:center;justify-content:space-between;padding:4px 0' }, [
++			E('span', { 'style': 'font-size:13px' }, [ dot(color, !on), it[1] ]),
++			E('span', { 'style': 'color:' + color + ';font-size:13px;font-weight:600' }, [ text ])
++		]));
++	});
++	return card('指示灯', rows);
++}
++
++function bandLabel(b) { return b === '5g' ? '5 GHz' : (b === '2g' ? '2.4 GHz' : txt(b)); }
++
++function radioRow(r, name) {
++	var up = r.up === 'true';
++	var head = E('div', { 'style': 'display:flex;align-items:center;justify-content:space-between' }, [
++		E('span', { 'style': 'font-size:13px' }, [ dot(up ? GREEN : GREY, !up), E('strong', {}, [ bandLabel(r.band) ]) ]),
++		E('span', { 'style': 'font-size:12px;color:' + (up ? GREEN : GREY) }, [ up ? '已启用' : '未启用' ])
++	]);
++	return E('div', { 'style': 'padding:7px 0;border-bottom:1px dashed rgba(127,127,127,0.2)' }, [
++		head,
++		kv('SSID', E('strong', {}, [ txt(r.ssid) ])),
++		kv('信道 / 频宽', (txt(r.channel) + ' / ' + txt(r.htmode))),
++		kv('已连接设备', (String(Number(r.clients) || 0) + ' 台')),
++		kv('MAC', E('span', { 'style': 'font-size:12px;color:#888' }, [ txt(r.mac) ]))
++	]);
++}
++
++function wirelessCard(d) {
++	var w = d.wireless || {};
++	return card('无线信息', [ radioRow(w.radio0 || {}, 'radio0'), radioRow(w.radio1 || {}, 'radio1') ],
++		null, [ 'admin', 'network', 'wireless' ]);
++}
++
++function modeLabel(m) {
++	switch (m) {
++	case 'epon-10g-1g': return '10G-EPON（10G/1G）';
++	case 'epon-10g-10g': return '10G-EPON（10G/10G）';
++	case 'xgpon': return 'XG-PON';
++	case 'xgspon': return 'XGS-PON';
++	case 'gpon': return 'GPON';
++	default: return txt(m);
++	}
++}
++
++function ponCard(d) {
++	var p = d.pon || {};
++	var ready = p.service_ready === 'true';
++	var authOk = p.ctc_auth === 'accepted';
++	var rows = [
++		kv('线路模式', modeLabel(p.mode)),
++		kv('MPCP 状态', txt(p.mpcp), 'EPON 注册'),
++		kv('LLID 已分配', colored(p.llid === 'true' ? '是' : '否', p.llid === 'true', p.llid !== 'true')),
++		kv('OAM 通道', colored(p.oam_online === 'true' ? '在线' : '未上线', p.oam_online === 'true', p.oam_online !== 'true')),
++		kv('CTC 认证', colored(authOk ? '已接受' : txt(p.ctc_auth), authOk, !authOk)),
++		kv('LOID', colored(p.loid === 'true' ? '已配置' : '未配置', p.loid === 'true')),
++		kv('服务就绪', colored(ready ? '是' : '否', ready, !ready))
++	];
++	return card('PON 注册', rows, null, [ 'admin', 'network', 'pon', 'config' ]);
++}
++
++function wanCard(d) {
++	var wan = d.wan || {};
++	var up = wan.up === 'true' && !!wan.ip;
++	return card('外网 WAN', [
++		kv('状态', colored(up ? '已连接' : '未连接', up), protoLabel(wan.proto)),
++		kv('IP 地址', colored(txt(wan.ip), up)),
++		kv('默认网关', txt(wan.gw)),
++		kv('DNS', txt(wan.dns)),
++		kv('已连接时长', txt(uptimeStr(wan.uptime))),
++		kv('下行 / 上行', txt(humanBytes(wan.rx)) + ' / ' + txt(humanBytes(wan.tx))),
++		kv('并发连接', txt(wan.conns) + ' 个'),
++		kv('在线设备', txt(wan.devices) + ' 台'),
++		kv('MAC', txt(wan.mac)),
++		kv('接口', txt(wan.label) + ' / ' + txt(wan.dev))
++	], null, [ 'admin', 'network', 'wan' ]);
++}
++
++function lanCard(d) {
++	var lan = d.lan || {};
++	var hasDhcp = lan.dhcp_start != null && lan.dhcp_start !== '';
++	var dhcpRange = hasDhcp
++		? (txt(lan.dhcp_start) + ' ~ ' + txt(lan.dhcp_limit) + ' · 租约 ' + txt(lan.dhcp_lease))
++		: '—';
++	return card('内网 LAN', [
++		kv('管理地址', txt(lan.ip) + (lan.netmask ? '/' + txt(lan.netmask) : '')),
++		kv('DHCP 地址池', dhcpRange),
++		kv('DHCP 客户端', txt(lan.leases) + ' 台'),
++		kv('桥内端口', txt(lan.ports))
++	], null, [ 'admin', 'network', 'lan' ]);
++}
++
++function backhaulLabel(b) {
++	switch (b) {
++	case 'fiber': return '光纤回传';
++	case 'wifi': return '无线回传';
++	case 'none': return '无（独立模式）';
++	default: return txt(b);
++	}
++}
++
++function fttrCard(d) {
++	var f = d.fttr || {};
++	var up = f.state === 'up';
++	var n = Number(f.slaves) || 0;
++	return card('FTTR 子机', [
++		kv('下联接口', txt(f.iface)),
++		kv('链路状态', colored(up ? '已连接' : '未连接', up), up ? '' : '下联未发光'),
++		kv('已连接子机', colored(n + ' 台', n > 0)),
++		kv('接口 MAC', E('span', { 'style': 'font-size:12px;color:#888' }, [ txt(f.mac) ]))
++	]);
++}
++
++function meshCard(d) {
++	var m = d.mesh || {};
++	var enabled = m.enabled === 'true';
++	return card('MESH 组网', [
++		kv('组网模式', enabled ? colored('Mesh 组网', true) : colored('独立模式', false, true)),
++		kv('回传方式', backhaulLabel(m.backhaul)),
++		kv('组网节点', txt(m.nodes) + ' 台（含本机）'),
++		kv('从节点', (Number(m.slaves) || 0) + ' 台')
++	]);
++}
++
++function voiceCard(d) {
++	var v = d.voice || {};
++	var supported = v.supported === 'true';
++	var enabled = v.enabled === 'true';
++	var rows = [
++		kv('语音功能', enabled ? colored('已启用', true) : (supported ? colored('未启用', false, true) : colored('不支持', false))),
++		kv('语音线路', (Number(v.lines) || 0) + ' 路')
++	];
++	if (!supported)
++		rows.push(E('div', { 'style': 'color:#95a5a6;font-size:12px;margin-top:6px;line-height:1.5' },
++			[ '本设备硬件/固件未提供语音电话（FXS）能力' ]));
++	return card('语音电话', rows);
++}
++
++function quickCard(d) {
++	var links = [
++		[ '外网 WAN 配置', [ 'admin', 'network', 'wan' ] ],
++		[ '内网 LAN 配置', [ 'admin', 'network', 'lan' ] ],
++		[ '无线网络配置', [ 'admin', 'network', 'wireless' ] ],
++		[ 'PON 线路配置', [ 'admin', 'network', 'pon', 'config' ] ]
++	];
++	var rows = links.map(function(l) {
++		return E('div', { 'style': 'padding:6px 0;border-bottom:1px dashed rgba(127,127,127,0.2)' }, [
++			cfgLink(l[1], l[0] + ' →')
++		]);
++	});
++	return card('快速入口', rows);
++}
++
++function portTable(ports) {
++	var t = E('table', { 'class': 'table', 'style': 'width:100%;margin-top:6px' });
++	t.appendChild(E('tr', { 'class': 'tr' }, [
++		E('th', { 'class': 'th left' }, [ '外壳标号' ]),
++		E('th', { 'class': 'th left' }, [ '系统接口' ]),
++		E('th', { 'class': 'th left' }, [ '速率' ]),
++		E('th', { 'class': 'th left' }, [ '用途' ]),
++		E('th', { 'class': 'th left' }, [ '链路' ]),
++		E('th', { 'class': 'th left' }, [ '已学设备' ]),
++		E('th', { 'class': 'th left' }, [ 'MAC' ])
++	]));
++	(ports || []).forEach(function(p) {
++		var up = p.carrier === '1';
++		t.appendChild(E('tr', { 'class': 'tr' }, [
++			E('td', { 'class': 'td left' }, [ E('strong', {}, [ txt(p.label) ]) ]),
++			E('td', { 'class': 'td left' }, [ txt(p.dev) ]),
++			E('td', { 'class': 'td left' }, [ txt(p.speed) ]),
++			E('td', { 'class': 'td left' }, [ colored(txt(p.role), p.role === 'LAN' ? true : null) ]),
++			E('td', { 'class': 'td left' }, [ colored(up ? '已连接' : '未接线', up, !up) ]),
++			E('td', { 'class': 'td left' }, [ String(Number(p.fdb) || 0) ]),
++			E('td', { 'class': 'td left', 'style': 'font-size:12px' }, [ txt(p.mac) ])
++		]));
++	});
++	return card('端口对照', [ t ],
++		'外壳 LAN4 = lan1（2.5G）、LAN3 = lan2、LAN2 = lan3、LAN1 = lan4');
++}
++
++return baseclass.extend({
++	title: '设备总览',
++	span: true,
++
++	load: function() {
++		return L.resolveDefault(fs.exec_direct('/usr/libexec/econet-overview'), null).then(function(out) {
++			try { return JSON.parse(out); } catch (e) { return null; }
++		});
++	},
++
++	render: function(d) {
++		if (!d)
++			return E('div', { 'style': 'color:' + RED }, [ '状态读取失败，请检查 /usr/libexec/econet-overview' ]);
++
++		var box = E('div', { 'style': 'padding-bottom:4px' }, [ banner(d) ]);
++		box.appendChild(grid([ ledCard(d), wirelessCard(d) ]));
++		box.appendChild(grid([ ponCard(d), wanCard(d) ]));
++		box.appendChild(grid([ lanCard(d), fttrCard(d) ]));
++		box.appendChild(grid([ meshCard(d), voiceCard(d) ]));
++		box.appendChild(grid([ quickCard(d) ]));
++		box.appendChild(grid([ portTable(d.ports) ]));
++		box.appendChild(E('div', { 'style': 'color:' + GREY + ';font-size:12px;margin-top:10px' }, [
++			'采样时间 ' + txt(d.ts) + ' · 数据来源 ifstatus / ponctl / pondctl / network.wireless / led'
++		]));
++		return box;
++	}
++});
+diff --git a/luci-app-pon/htdocs/luci-static/resources/view/status/index.js b/luci-app-pon/htdocs/luci-static/resources/view/status/index.js
+new file mode 100644
+index 0000000..91d0cb2
+--- /dev/null
++++ b/luci-app-pon/htdocs/luci-static/resources/view/status/index.js
+@@ -0,0 +1,153 @@
++'use strict';
++'require view';
++'require dom';
++'require poll';
++'require fs';
++'require network';
++'require ui';
++
++return view.extend({
++	handleToggleSection: function(include, container, ev) {
++		var btn = ev.currentTarget;
++
++		include.hide = !include.hide;
++		btn.setAttribute('data-style', include.hide ? 'active' : 'inactive');
++		btn.setAttribute('class', include.hide ? 'label notice' : 'label');
++		btn.firstChild.data = include.hide ? _('Show') : _('Hide');
++		btn.blur();
++		container.style.display = include.hide ? 'none' : 'block';
++
++		if (include.hide) {
++			localStorage.setItem(include.id, 'hide');
++		}
++		else {
++			dom.content(container, E('p', {}, E('em', { 'class': 'spinning' }, [ _('Collecting data...') ])));
++			localStorage.removeItem(include.id);
++		}
++	},
++
++	invokeIncludesLoad: function(includes, first_load) {
++		var tasks = [], has_load = false;
++
++		for (var i = 0; i < includes.length; i++) {
++			if (includes[i].hide && !first_load) {
++				tasks.push(null);
++				continue;
++			}
++			if (typeof(includes[i].load) == 'function') {
++				tasks.push(includes[i].load().catch(L.bind(function() {
++					this.failed = true;
++				}, includes[i])));
++				has_load = true;
++			}
++			else {
++				tasks.push(null);
++			}
++		}
++
++		return has_load ? Promise.all(tasks) : Promise.resolve(null);
++	},
++
++	poll_status: function(includes, containers, first_load) {
++		return network.flushCache().then(L.bind(this.invokeIncludesLoad, this, includes, first_load)).then(function(results) {
++			for (var i = 0; i < includes.length; i++) {
++				var content = null;
++
++				if (includes[i].hide && !first_load)
++					continue;
++				if (includes[i].failed)
++					continue;
++				if (typeof(includes[i].render) == 'function')
++					content = includes[i].render(results ? results[i] : null);
++				else if (includes[i].content != null)
++					content = includes[i].content;
++				if (typeof(includes[i].oneshot) == 'function') {
++					includes[i].oneshot(results ? results[i] : null);
++					includes[i].oneshot = null;
++				}
++				if (content != null) {
++					containers[i].parentNode.style.display = '';
++					containers[i].parentNode.classList.add('fade-in');
++					if (!includes[i].hide)
++						dom.content(containers[i], content);
++				}
++			}
++
++			var ssi = document.querySelector('div.includes');
++			if (ssi) {
++				ssi.style.display = '';
++				ssi.classList.add('fade-in');
++			}
++		});
++	},
++
++	load: function() {
++		return L.resolveDefault(fs.list('/www' + L.resource('view/status/include')), []).then(function(entries) {
++			return Promise.all(entries.filter(function(e) {
++				return (e.type == 'file' && e.name.match(/\.js$/));
++			}).map(function(e) {
++				return 'view.status.include.' + e.name.replace(/\.js$/, '');
++			}).sort().map(function(n) {
++				return L.require(n);
++			}));
++		});
++	},
++
++	render: function(includes) {
++		var rv = E('div', {
++				'class': 'econet-grid',
++				'style': 'display:grid;grid-template-columns:repeat(auto-fit,minmax(400px,1fr));'
++					+ 'gap:14px;align-items:start'
++			}), containers = [];
++
++		for (var i = 0; i < includes.length; i++) {
++			var title = null;
++
++			if (includes[i].title != null)
++				title = includes[i].title;
++			else
++				title = String(includes[i]).replace(/^\[ViewStatusInclude\d+_(.+)Class\]$/, function(m, n) {
++					return n.replace(/(^|_)(.)/g, function(m, s, c) {
++						return (s ? ' ' : '') + c.toUpperCase();
++					});
++				});
++
++			includes[i].id = title;
++			includes[i].hide = localStorage.getItem(includes[i].id) == 'hide';
++
++			var sectionStyle = 'display: none';
++			if (includes[i].span === true)
++				sectionStyle += '; grid-column: 1 / -1';
++
++			var container = E('div');
++			rv.appendChild(E('div', { 'class': 'cbi-section', 'style': sectionStyle }, [
++				E('div', { 'class': 'cbi-title' }, [
++					E('h3', { 'style': 'display: flex; justify-content: space-between' }, [
++						title || '-',
++						E('span', {
++							'class': includes[i].hide ? 'label notice' : 'label',
++							'role': 'button',
++							'style': 'display: flex; align-items: center; justify-content: center; min-width: 4em',
++							'data-style': includes[i].hide ? 'active' : 'inactive',
++							'data-indicator': 'poll-status',
++							'data-clickable': 'true',
++							'click': ui.createHandlerFn(this, 'handleToggleSection', includes[i], container)
++						}, [ _(includes[i].hide ? 'Show' : 'Hide') ])
++					])
++				]),
++				container
++			]));
++			containers.push(container);
++		}
++
++		return this.poll_status(includes, containers, true).then(L.bind(function() {
++			return poll.add(L.bind(this.poll_status, this, includes, containers));
++		}, this)).then(function() {
++			return rv;
++		});
++	},
++
++	handleSaveApply: null,
++	handleSave: null,
++	handleReset: null
++});
+diff --git a/luci-app-pon/root/usr/libexec/econet-overview b/luci-app-pon/root/usr/libexec/econet-overview
+new file mode 100644
+index 0000000..81d94ab
+--- /dev/null
++++ b/luci-app-pon/root/usr/libexec/econet-overview
+@@ -0,0 +1,173 @@
++#!/bin/sh
++# econet-overview - 汇总 系统/WAN/LAN/端口/PON/无线/指示灯 状态为 JSON，供 LuCI 总览页使用
++# SPDX-License-Identifier: GPL-2.0-only
++
++j() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
++
++BR=$(uci show network 2>/dev/null | grep -E '^network\.@device\[[0-9]+\]\.type=.bridge.' | cut -d. -f1-2 | head -1)
++BRPORTS=$(uci -q get "$BR.ports" 2>/dev/null)
++WANDEV=$(uci -q get network.wan.device 2>/dev/null)
++[ -n "$WANDEV" ] || WANDEV=$(uci -q get network.wan.ifname 2>/dev/null)
++[ -n "$WANDEV" ] || WANDEV=pon0
++WANPHY="${WANDEV%%.*}"
++WANPROTO=$(uci -q get network.wan.proto 2>/dev/null)
++
++IFSTATUS=$(ifstatus wan 2>/dev/null)
++WANUP=$(printf '%s' "$IFSTATUS" | grep -o '"up": *[a-z]*' | head -1 | awk '{print $2}')
++WANIP=$(printf '%s' "$IFSTATUS" | grep -o '"address": *"[^"]*"' | head -1 | cut -d'"' -f4)
++WANGW=$(printf '%s' "$IFSTATUS" | grep -o '"nexthop": *"[^"]*"' | head -1 | cut -d'"' -f4)
++WANDNS=$(printf '%s' "$IFSTATUS" | sed -n '/"dns-server": \[/,/\]/p' | grep -o '"[0-9.]*"' | tr -d '"' | tr '\n' ',' | sed 's/,$//')
++WANUP_TIME=$(printf '%s' "$IFSTATUS" | jsonfilter -e '@.uptime' 2>/dev/null)
++WANL3=$(printf '%s' "$IFSTATUS" | jsonfilter -e '@.l3_device' 2>/dev/null)
++[ -n "$WANL3" ] || WANL3="$WANPHY"
++WANRX=$(awk -v d="$WANL3:" '$1==d {print $2}' /proc/net/dev 2>/dev/null)
++WANTX=$(awk -v d="$WANL3:" '$1==d {print $10}' /proc/net/dev 2>/dev/null)
++WANMAC=$(cat "/sys/class/net/$WANPHY/address" 2>/dev/null)
++WANCONN=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null)
++[ -n "$WANCONN" ] || WANCONN=$(wc -l < /proc/net/nf_conntrack 2>/dev/null | tr -d ' ')
++WANDEVICES=$(grep -o 'src=192\.168\.[0-9.]*' /proc/net/nf_conntrack 2>/dev/null | sed 's/^src=//' | grep -v '\.255$' | sort -u | wc -l)
++LANIP=$(ip -4 addr show br-lan 2>/dev/null | grep -o 'inet [0-9./]*' | head -1 | awk '{print $2}' | cut -d/ -f1)
++LANMASK=$(ip -4 addr show br-lan 2>/dev/null | grep -o 'inet [0-9./]*' | head -1 | awk '{print $2}' | cut -d/ -f2)
++LEASES=$(wc -l < /tmp/dhcp.leases 2>/dev/null || echo 0)
++DHCPSTART=$(uci -q get dhcp.lan.start 2>/dev/null)
++DHCPLIMIT=$(uci -q get dhcp.lan.limit 2>/dev/null)
++DHCPLEASE=$(uci -q get dhcp.lan.leasetime 2>/dev/null)
++
++# ---- 系统信息 ----
++HOSTNAME=$(cat /proc/sys/kernel/hostname 2>/dev/null)
++MODEL=$(cat /tmp/sysinfo/model 2>/dev/null)
++[ -n "$MODEL" ] || MODEL=$(jsonfilter -i /etc/board.json -e '@.model.name' 2>/dev/null)
++[ -n "$MODEL" ] || MODEL='ECONET EN7581 AT ONU'
++FWREL=$(grep -m1 'DISTRIB_RELEASE' /etc/openwrt_release 2>/dev/null | cut -d"'" -f2)
++KERNEL=$(uname -r 2>/dev/null)
++UPTIME=$(awk '{print $1}' /proc/uptime 2>/dev/null)
++LOAD=$(awk '{print $1" "$2" "$3}' /proc/loadavg 2>/dev/null)
++LOCALTIME=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)
++
++# ---- 内存 (kB) ----
++MEMTOTAL=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null)
++MEMAVAIL=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null)
++[ -n "$MEMAVAIL" ] || MEMAVAIL=$(awk '/^MemFree:/{f=$2}/^Buffers:/{b=$2}/^Cached:/{c=$2}END{print f+b+c}' /proc/meminfo 2>/dev/null)
++
++# ---- 存储 (kB, overlay 优先) ----
++STROW=$(df -kP /overlay 2>/dev/null | tail -1)
++[ -n "$STROW" ] || STROW=$(df -kP / 2>/dev/null | tail -1)
++STTOTAL=$(printf '%s' "$STROW" | awk '{print $2}')
++STUSED=$(printf '%s' "$STROW" | awk '{print $3}')
++STAVAIL=$(printf '%s' "$STROW" | awk '{print $4}')
++
++S=$(/usr/sbin/ponctl status --json 2>/dev/null)
++P=$(/usr/bin/pondctl status --line line0 2>/dev/null)
++g() { printf '%s' "$S" | jsonfilter -e "@.$1" 2>/dev/null || printf 'n/a'; }
++h() { printf '%s' "$P" | jsonfilter -e "@.$1" 2>/dev/null || printf 'n/a'; }
++
++# ---- FTTR 下联 ----
++FTTRIF=fttr0
++FTTRSTATE=$(cat /sys/class/net/$FTTRIF/operstate 2>/dev/null)
++FTTRLINK=$(cat /sys/class/net/$FTTRIF/carrier 2>/dev/null)
++[ "$FTTRLINK" = '1' ] || FTTRLINK=0
++FTTRMAC=$(cat /sys/class/net/$FTTRIF/address 2>/dev/null)
++# 下联子机数：FTTR 从猫经下联光口接入，当前无专用管理 daemon，按接口链路与转发表估算
++FTTRSLAVES=0
++[ "$FTTRSTATE" = 'up' ] && FTTRSLAVES=$(bridge fdb show 2>/dev/null | grep "dev $FTTRIF" | grep -v permanent | wc -l)
++
++# ---- MESH 组网 ----
++# 无线 mesh：无 802.11s / EasyMesh 配置时视为未组网（单主猫独立模式）
++MESHENABLED=false
++MESHBACKHAUL=none
++MESHNODES=1
++MESHSLAVES=0
++# 无线从节点（mesh 点）探测：非 AP 模式的无线接口数量
++MESHPOINT=$(ubus call network.wireless status 2>/dev/null | jsonfilter -e '@.*.interfaces[0].config.mode' 2>/dev/null | grep -cE 'mesh|adhoc|sta')
++[ "$MESHPOINT" -gt 0 ] 2>/dev/null && { MESHENABLED=true; MESHBACKHAUL=wifi; MESHSLAVES=$MESHPOINT; MESHNODES=$((MESHSLAVES+1)); }
++
++# ---- 语音 ----
++# 检测语音能力：FXS/SLIC 设备树节点或 VoIP 进程均不存在则视为不支持
++VOICEENABLED=false
++VOICESUPPORTED=false
++VOICELINES=0
++[ -d /sys/class/leds/*phone* ] 2>/dev/null && VOICESUPPORTED=true
++ls /proc/device-tree 2>/dev/null | grep -qEi 'voice|fxs|slic|telephony' && VOICESUPPORTED=true
++pgrep -f 'sip|voip|asterisk' >/dev/null 2>&1 && { VOICESUPPORTED=true; VOICEENABLED=true; }
++
++# ---- 无线信息 ----
++WIFIFILE=/tmp/econet-wifi.json
++ubus call network.wireless status > "$WIFIFILE" 2>/dev/null
++wifi_radio() { jsonfilter -i "$WIFIFILE" -e "@[\"$1\"].$2" 2>/dev/null; }
++wifi_iface() { jsonfilter -i "$WIFIFILE" -e "@[\"$1\"].interfaces[0].$2" 2>/dev/null; }
++
++wifi_block() { # $1 = radio name
++	local up band ch ht ssid if clients mac
++	up=$(wifi_radio "$1" up)
++	band=$(wifi_radio "$1" config.band)
++	ch=$(wifi_radio "$1" config.channel)
++	ht=$(wifi_radio "$1" config.htmode)
++	ssid=$(wifi_iface "$1" config.ssid)
++	if=$(wifi_iface "$1" ifname)
++	clients=$(iw dev "$if" station dump 2>/dev/null | grep -c '^Station')
++	mac=$(cat "/sys/class/net/$if/address" 2>/dev/null)
++	printf '{"up":"%s","band":"%s","channel":"%s","htmode":"%s","ssid":"%s","ifname":"%s","clients":"%s","mac":"%s"}' \
++		"$(j "$up")" "$(j "$band")" "$(j "$ch")" "$(j "$ht")" "$(j "$ssid")" "$(j "$if")" "$(j "$clients")" "$(j "$mac")"
++}
++
++# ---- 指示灯 ----
++led() { cat "/sys/class/leds/$1/brightness" 2>/dev/null || printf '0'; }
++
++# 外壳标号 <-> 内核接口 (实测反序)
++label_of() {
++	case "$1" in
++		lan1) printf 'LAN4 (2.5G)' ;;
++		lan2) printf 'LAN3' ;;
++		lan3) printf 'LAN2' ;;
++		lan4) printf 'LAN1' ;;
++		pon0) printf 'PON 光口' ;;
++		*) printf '%s' "$1" ;;
++	esac
++}
++
++printf '{"ts":"%s","sys":{"hostname":"%s","model":"%s","fw":"%s","kernel":"%s","uptime":"%s","load":"%s","localtime":"%s"},"mem":{"total":"%s","avail":"%s"},"storage":{"total":"%s","used":"%s","avail":"%s"},"wan":{"dev":"%s","label":"%s","up":"%s","ip":"%s","gw":"%s","dns":"%s","proto":"%s","carrier":"%s","speed":"%s","uptime":"%s","mac":"%s","rx":"%s","tx":"%s","conns":"%s","devices":"%s"},"lan":{"ip":"%s","netmask":"%s","ports":"%s","leases":"%s","dhcp_start":"%s","dhcp_limit":"%s","dhcp_lease":"%s"},"wireless":{"radio0":%s,"radio1":%s},"leds":{"power":"%s","pon":"%s","los":"%s","online":"%s","wlan":"%s"},"ports":[' \
++	"$(j "$LOCALTIME")" \
++	"$(j "$HOSTNAME")" "$(j "$MODEL")" "$(j "$FWREL")" "$(j "$KERNEL")" \
++	"$(j "$UPTIME")" "$(j "$LOAD")" "$(j "$LOCALTIME")" \
++	"$(j "$MEMTOTAL")" "$(j "$MEMAVAIL")" \
++	"$(j "$STTOTAL")" "$(j "$STUSED")" "$(j "$STAVAIL")" \
++	"$(j "$WANDEV")" "$(j "$(label_of "$WANPHY")")" "$(j "$WANUP")" \
++	"$(j "$WANIP")" "$(j "$WANGW")" "$(j "$WANDNS")" "$(j "$WANPROTO")" \
++	"$(cat /sys/class/net/$WANPHY/carrier 2>/dev/null)" \
++	"$(j "$(ethtool "$WANPHY" 2>/dev/null | grep -m1 'Speed:' | awk '{print $2}')")" \
++	"$(j "$WANUP_TIME")" "$(j "$WANMAC")" "$(j "$WANRX")" "$(j "$WANTX")" \
++	"$(j "$WANCONN")" "$(j "$WANDEVICES")" \
++	"$(j "$LANIP")" "$(j "$LANMASK")" "$(j "$BRPORTS")" "$(j "$LEASES")" \
++	"$(j "$DHCPSTART")" "$(j "$DHCPLIMIT")" "$(j "$DHCPLEASE")" \
++	"$(wifi_block radio0)" "$(wifi_block radio1)" \
++	"$(led green:power)" "$(led green:wan)" "$(led red:wan)" "$(led green:wan-online)" "$(led green:wlan)"
++
++first=1
++for dev in lan1 lan2 lan3 lan4; do
++	[ "$first" = 1 ] || printf ','
++	first=0
++	case " $BRPORTS " in
++		*" $dev "*) role='LAN' ;;
++		*) if [ "$dev" = "$WANDEV" ]; then role='WAN'; else role='未使用'; fi ;;
++	esac
++	car=$(cat /sys/class/net/$dev/carrier 2>/dev/null)
++	spd=$(ethtool $dev 2>/dev/null | grep -m1 'Speed:' | awk '{print $2}')
++	[ -n "$spd" ] || spd='-'
++	[ "$spd" = 'Unknown!' ] && spd='未协商'
++	mac=$(cat /sys/class/net/$dev/address 2>/dev/null)
++	fdb=$(bridge fdb show 2>/dev/null | grep "dev $dev" | grep -v permanent | wc -l)
++	printf '{"dev":"%s","label":"%s","role":"%s","carrier":"%s","speed":"%s","mac":"%s","fdb":"%s"}' \
++		"$(j "$dev")" "$(j "$(label_of $dev)")" "$(j "$role")" "$(j "$car")" "$(j "$spd")" "$(j "$mac")" "$(j "$fdb")"
++done
++
++printf '],"pon":{"mode":"%s","active":"%s","lifecycle":"%s","optical":"%s","rx":"%s","tx":"%s","temp":"%s","bias":"%s","voltage":"%s","calib":"%s","mpcp":"%s","llid":"%s","loid":"%s","agent":"%s","oam_online":"%s","ctc_auth":"%s","service_ready":"%s"},"fttr":{"iface":"%s","state":"%s","link":"%s","mac":"%s","slaves":"%s"},"mesh":{"enabled":"%s","backhaul":"%s","nodes":"%s","slaves":"%s"},"voice":{"enabled":"%s","supported":"%s","lines":"%s"}}\n' \
++	"$(j "$(g line.configured_mode)")" "$(j "$(g line.active_mode)")" "$(j "$(g line.lifecycle)")" \
++	"$(j "$(g line.optical_signal)")" "$(j "$(g frontend.rx_power_dbm)")" "$(j "$(g frontend.tx_power_dbm)")" \
++	"$(j "$(g frontend.temperature_celsius)")" "$(j "$(g frontend.tx_bias_ma)")" "$(j "$(g frontend.voltage_volts)")" \
++	"$(j "$(g frontend.calibration)")" \
++	"$(j "$(g registration.mpcp_state)")" "$(j "$(g registration.llid_valid)")" \
++	"$(j "$(h loid_configured)")" "$(j "$(h interface)")" "$(j "$(h channel_available)")" \
++	"$(j "$(h authentication_status)")" "$(j "$(g datapath.service_ready)")" \
++	"$(j "$FTTRIF")" "$(j "$FTTRSTATE")" "$(j "$FTTRLINK")" "$(j "$FTTRMAC")" "$(j "$FTTRSLAVES")" \
++	"$(j "$MESHENABLED")" "$(j "$MESHBACKHAUL")" "$(j "$MESHNODES")" "$(j "$MESHSLAVES")" \
++	"$(j "$VOICEENABLED")" "$(j "$VOICESUPPORTED")" "$(j "$VOICELINES")"
+diff --git a/luci-app-pon/root/usr/libexec/econet-pon-detail b/luci-app-pon/root/usr/libexec/econet-pon-detail
+new file mode 100644
+index 0000000..61872c7
+--- /dev/null
++++ b/luci-app-pon/root/usr/libexec/econet-pon-detail
+@@ -0,0 +1,32 @@
++#!/bin/sh
++# econet-pon-detail - 输出 PON 业务 VLAN / WAN 状态 / 流量 / 数据通路，供 PON 状态页展示
++# SPDX-License-Identifier: GPL-2.0-only
++
++j() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
++
++WANDEV=$(uci -q get network.wan.device 2>/dev/null)
++[ -n "$WANDEV" ] || WANDEV=$(uci -q get network.wan.ifname 2>/dev/null)
++WANPROTO=$(uci -q get network.wan.proto 2>/dev/null)
++
++# 业务 VLAN：device 形如 pon0.41 -> 41
++VLANID=$(printf '%s' "$WANDEV" | grep -oE '\.([0-9]+)$' | cut -d. -f2)
++
++IFSTATUS=$(ifstatus wan 2>/dev/null)
++L3=$(printf '%s' "$IFSTATUS" | jsonfilter -e '@.l3_device' 2>/dev/null)
++[ -n "$L3" ] || L3="${WANDEV%%.*}"
++WANIP=$(printf '%s' "$IFSTATUS" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)
++WANUP=$(printf '%s' "$IFSTATUS" | grep -o '"up": *[a-z]*' | head -1 | awk '{print $2}')
++
++RX=$(awk -v d="$L3:" '$1==d {print $2}' /proc/net/dev 2>/dev/null)
++TX=$(awk -v d="$L3:" '$1==d {print $10}' /proc/net/dev 2>/dev/null)
++
++# 数据通路（业务流映射）：ponctl data-path show -> "configured=1 count=0 pending=0"
++DP=$(ponctl --device pon0 data-path show 2>/dev/null | tr '\n' ' ')
++DPCFG=$(printf '%s' "$DP" | grep -oE 'configured=[0-9]+' | cut -d= -f2)
++DPCNT=$(printf '%s' "$DP" | grep -oE 'count=[0-9]+' | cut -d= -f2)
++DPPEND=$(printf '%s' "$DP" | grep -oE 'pending=[0-9]+' | cut -d= -f2)
++
++printf '{"wan_dev":"%s","wan_proto":"%s","vlan":"%s","l3_dev":"%s","ip":"%s","up":"%s","rx":"%s","tx":"%s","datapath_configured":"%s","datapath_count":"%s","datapath_pending":"%s"}' \
++	"$(j "$WANDEV")" "$(j "$WANPROTO")" "$(j "$VLANID")" "$(j "$L3")" \
++	"$(j "$WANIP")" "$(j "$WANUP")" "$(j "$RX")" "$(j "$TX")" \
++	"$(j "$DPCFG")" "$(j "$DPCNT")" "$(j "$DPPEND")"
+diff --git a/luci-app-pon/root/usr/libexec/econet-wan-apply b/luci-app-pon/root/usr/libexec/econet-wan-apply
+new file mode 100644
+index 0000000..b0c93ec
+--- /dev/null
++++ b/luci-app-pon/root/usr/libexec/econet-wan-apply
+@@ -0,0 +1,43 @@
++#!/bin/sh
++# econet-wan-apply - 应用 WAN 配置：根据各 WAN 接口占用的物理端口，自动调整 br-lan 桥成员端口
++# 然后提交 UCI 并重载网络/防火墙。
++# SPDX-License-Identifier: GPL-2.0-only
++
++# 找出所有 wan* 接口占用的物理 LAN 口
++wan_ports=""
++for ifname in wan wan2 wan3 wan4; do
++	proto=$(uci -q get network.$ifname.proto 2>/dev/null)
++	if [ -n "$proto" ] && [ "$proto" != "none" ]; then
++		dev=$(uci -q get network.$ifname.device 2>/dev/null)
++		[ -n "$dev" ] || dev=$(uci -q get network.$ifname.ifname 2>/dev/null)
++		phy="${dev%%.*}"
++		case "$phy" in
++			lan1|lan2|lan3|lan4) wan_ports="$wan_ports $phy" ;;
++		esac
++	fi
++done
++
++# 找到 br-lan 桥（第一个 bridge 类型 device）
++BR=$(uci show network 2>/dev/null | grep -E '^network\.@device\[[0-9]+\]\.type=.bridge.' | cut -d. -f1-2 | head -1)
++[ -n "$BR" ] || exit 0
++
++# 重新计算桥成员：保留未分配给 WAN 的 LAN 口
++newports=""
++for p in lan1 lan2 lan3 lan4; do
++	case " $wan_ports " in
++		*" $p "*) continue ;;
++	esac
++	newports="$newports $p"
++done
++newports=$(printf '%s' "$newports" | tr -s ' ' | sed 's/^ //; s/ $//')
++
++# 覆盖端口列表
++uci -q delete "$BR.ports" 2>/dev/null
++for p in $newports; do
++	uci -q add_list "$BR.ports=$p"
++done
++
++uci commit network
++/etc/init.d/network reload
++/etc/init.d/firewall reload
++exit 0
+diff --git a/luci-app-pon/root/usr/libexec/econet-wan-list b/luci-app-pon/root/usr/libexec/econet-wan-list
+new file mode 100644
+index 0000000..99a8b54
+--- /dev/null
++++ b/luci-app-pon/root/usr/libexec/econet-wan-list
+@@ -0,0 +1,54 @@
++#!/bin/sh
++# econet-wan-list - 列出所有 WAN 接口及其状态，供 WAN 配置页展示
++# SPDX-License-Identifier: GPL-2.0-only
++
++j() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
++
++label_of() { # $1 = device（如 pon0.41 / lan1）
++	case "$1" in
++		lan1) printf 'LAN4 (2.5G)' ;;
++		lan2) printf 'LAN3' ;;
++		lan3) printf 'LAN2' ;;
++		lan4) printf 'LAN1' ;;
++		pon0) printf 'PON 光口' ;;
++		pon0.*) printf 'PON 光口 (VLAN %s)' "${1##*.}" ;;
++		*) printf '%s' "$1" ;;
++	esac
++}
++
++wan_block() { # $1 = 接口名
++	local dev proto ifstatus up ip gw dns uptime l3 rx tx mac phy carrier speed label
++	dev=$(uci -q get network.$1.device 2>/dev/null)
++	[ -n "$dev" ] || dev=$(uci -q get network.$1.ifname 2>/dev/null)
++	proto=$(uci -q get network.$1.proto 2>/dev/null)
++	[ -n "$proto" ] || proto='none'
++	phy="${dev%%.*}"
++	[ -n "$phy" ] || phy='-'
++	label=$(label_of "$dev")
++	ifstatus=$(ifstatus "$1" 2>/dev/null)
++	up=$(printf '%s' "$ifstatus" | grep -o '"up": *[a-z]*' | head -1 | awk '{print $2}')
++	ip=$(printf '%s' "$ifstatus" | grep -o '"address": *"[^"]*"' | head -1 | cut -d'"' -f4)
++	gw=$(printf '%s' "$ifstatus" | grep -o '"nexthop": *"[^"]*"' | head -1 | cut -d'"' -f4)
++	dns=$(printf '%s' "$ifstatus" | sed -n '/"dns-server": \[/,/\]/p' | grep -o '"[0-9.]*"' | tr -d '"' | tr '\n' ',' | sed 's/,$//')
++	uptime=$(printf '%s' "$ifstatus" | jsonfilter -e '@.uptime' 2>/dev/null)
++	l3=$(printf '%s' "$ifstatus" | jsonfilter -e '@.l3_device' 2>/dev/null)
++	[ -n "$l3" ] || l3="$phy"
++	rx=$(awk -v d="$l3:" '$1==d {print $2}' /proc/net/dev 2>/dev/null)
++	tx=$(awk -v d="$l3:" '$1==d {print $10}' /proc/net/dev 2>/dev/null)
++	mac=$(cat "/sys/class/net/$phy/address" 2>/dev/null)
++	carrier=$(cat /sys/class/net/$phy/carrier 2>/dev/null)
++	speed=$(ethtool "$phy" 2>/dev/null | grep -m1 'Speed:' | awk '{print $2}')
++	printf '{"name":"%s","dev":"%s","label":"%s","proto":"%s","up":"%s","ip":"%s","gw":"%s","dns":"%s","uptime":"%s","rx":"%s","tx":"%s","mac":"%s","carrier":"%s","speed":"%s"}' \
++		"$(j "$1")" "$(j "$dev")" "$(j "$label")" "$(j "$proto")" "$(j "$up")" "$(j "$ip")" "$(j "$gw")" "$(j "$dns")" "$(j "$uptime")" "$(j "$rx")" "$(j "$tx")" "$(j "$mac")" "$(j "$carrier")" "$(j "$speed")"
++}
++
++printf '{"wans":['
++first=1
++for ifname in wan wan2 wan3 wan4; do
++	if [ "$ifname" = "wan" ] || uci -q get network.$ifname >/dev/null 2>&1; then
++		[ "$first" = 1 ] || printf ','
++		first=0
++		wan_block "$ifname"
++	fi
++done
++printf ']}\n'
+diff --git a/luci-app-pon/root/usr/share/luci/menu.d/luci-app-pon.json b/luci-app-pon/root/usr/share/luci/menu.d/luci-app-pon.json
+index 69fa55c..7f5aa61 100644
+--- a/luci-app-pon/root/usr/share/luci/menu.d/luci-app-pon.json
++++ b/luci-app-pon/root/usr/share/luci/menu.d/luci-app-pon.json
+@@ -48,5 +48,29 @@
+ 		"depends": {
+ 			"fs": { "/usr/libexec/airoha-pon-debug": "executable" }
+ 		}
++	},
++	"admin/network/wan": {
++		"title": "WAN",
++		"order": 52,
++		"action": {
++			"type": "view",
++			"path": "network/wan"
++		},
++		"depends": {
++			"acl": [ "luci-app-pon" ],
++			"uci": { "network": true }
++		}
++	},
++	"admin/network/lan": {
++		"title": "LAN",
++		"order": 53,
++		"action": {
++			"type": "view",
++			"path": "network/lan"
++		},
++		"depends": {
++			"acl": [ "luci-app-pon" ],
++			"uci": { "network": true }
++		}
+ 	}
+ }
+diff --git a/luci-app-pon/root/usr/share/rpcd/acl.d/luci-app-pon.json b/luci-app-pon/root/usr/share/rpcd/acl.d/luci-app-pon.json
+index 0b555ce..266b953 100644
+--- a/luci-app-pon/root/usr/share/rpcd/acl.d/luci-app-pon.json
++++ b/luci-app-pon/root/usr/share/rpcd/acl.d/luci-app-pon.json
+@@ -2,33 +2,88 @@
+ 	"luci-app-pon": {
+ 		"description": "Grant access to PON configuration and board data",
+ 		"read": {
+-			"cgi-io": [ "exec" ],
+-			"uci": [ "pon", "airoha-pon-debug" ],
++			"cgi-io": [
++				"exec"
++			],
++			"uci": [
++				"pon",
++				"airoha-pon-debug",
++				"network",
++				"dhcp"
++			],
+ 			"ubus": {
+-				"file": [ "read" ]
++				"file": [
++					"read"
++				]
+ 			},
+ 			"file": {
+-				"/usr/sbin/ponctl --device * status": [ "exec" ],
+-				"/usr/sbin/ponctl --device * status --json": [ "exec" ],
+-				"/usr/bin/pondctl status --line *": [ "exec" ],
+-				"/usr/libexec/pon-board-identity list": [ "exec" ],
+-				"/usr/libexec/pon-board-identity read *": [ "exec" ],
+-				"/usr/libexec/airoha-pon-data list": [ "exec" ],
+-				"/tmp/pon-debug.tar.gz": [ "read" ]
++				"/usr/sbin/ponctl --device * status": [
++					"exec"
++				],
++				"/usr/sbin/ponctl --device * status --json": [
++					"exec"
++				],
++				"/usr/bin/pondctl status --line *": [
++					"exec"
++				],
++				"/usr/libexec/pon-board-identity list": [
++					"exec"
++				],
++				"/usr/libexec/pon-board-identity read *": [
++					"exec"
++				],
++				"/usr/libexec/airoha-pon-data list": [
++					"exec"
++				],
++				"/tmp/pon-debug.tar.gz": [
++					"read"
++				],
++				"/usr/libexec/econet-overview": [
++					"exec"
++				],
++				"/usr/libexec/econet-pon-detail": [
++					"exec"
++				],
++				"/usr/libexec/econet-wan-list": [
++					"exec"
++				]
+ 			}
+ 		},
+ 		"write": {
+-			"cgi-io": [ "upload" ],
+-			"uci": [ "pon", "airoha-pon-debug" ],
++			"cgi-io": [
++				"upload"
++			],
++			"uci": [
++				"pon",
++				"airoha-pon-debug",
++				"network",
++				"dhcp"
++			],
+ 			"ubus": {
+-				"file": [ "exec", "write" ]
++				"file": [
++					"exec",
++					"write"
++				]
+ 			},
+ 			"file": {
+-				"/tmp/pon-board-data.bin": [ "write" ],
+-				"/usr/libexec/airoha-pon-data write *": [ "exec" ],
+-				"/usr/libexec/pon-board-identity write *": [ "exec" ],
+-				"/usr/libexec/airoha-pon-debug collect": [ "exec" ],
+-				"/usr/libexec/airoha-pon-debug restart": [ "exec" ]
++				"/tmp/pon-board-data.bin": [
++					"write"
++				],
++				"/usr/libexec/airoha-pon-data write *": [
++					"exec"
++				],
++				"/usr/libexec/pon-board-identity write *": [
++					"exec"
++				],
++				"/usr/libexec/airoha-pon-debug collect": [
++					"exec"
++				],
++				"/usr/libexec/airoha-pon-debug restart": [
++					"exec"
++				],
++				"/usr/libexec/econet-wan-apply": [
++					"exec"
++				]
+ 			}
+ 		}
+ 	}

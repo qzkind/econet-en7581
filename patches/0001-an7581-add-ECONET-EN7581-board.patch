@@ -88,10 +88,10 @@ new file mode 100644
 +#include <env/airoha/an758x.env>
 +#include <env/airoha/an758x-ubi.env>
 +loadaddr=0x90000000
-+bootfile=ponwrt-airoha-an7581-econet-en7581-initramfs-recovery.itb
++bootfile=luminalwrt-airoha-an7581-econet_en7581-initramfs-recovery.itb
 +bootfile_bl2=an7581-econet-en7581-preloader.bin
 +bootfile_fip=an7581-econet-en7581-bl31-u-boot.fip
-+bootfile_upg=ponwrt-airoha-an7581-econet-en7581-squashfs-sysupgrade.itb
++bootfile_upg=luminalwrt-airoha-an7581-econet_en7581-squashfs-sysupgrade.itb
 +bootled_status=green:power
 +bootmenu_title=U-Boot ECONET EN7581
 +mtdids=nand0=nand0

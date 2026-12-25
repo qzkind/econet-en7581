@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 git init -q
 git checkout -q -b main 2>/dev/null || true
 git add -A
-git -c user.name="ECONET Builder" -c user.email="builder@local" commit -q -m "ECONET EN7581: PonWrt mainline patches and cloud build workflow" || true
+git -c user.name="ECONET Builder" -c user.email="builder@local" commit -q -m "ECONET EN7581: LuminaWrt firmware patches and cloud build workflow" || true
 git remote remove origin 2>/dev/null || true
 git remote add origin "$1"
 if [ -n "${GITHUB_TOKEN:-}" ]; then
@@ -16,4 +16,4 @@ if [ -n "${GITHUB_TOKEN:-}" ]; then
 else
   git push -u origin main --force
 fi
-echo "Pushed. Open Actions -> 'Build ECONET EN7581 (PonWrt mainline)' -> Run workflow."
+echo "Pushed. Open Actions -> 'Build ECONET EN7581 (LuminaWrt firmware)' -> Run workflow."

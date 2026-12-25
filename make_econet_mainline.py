@@ -113,10 +113,10 @@ assert ub_def_new != ub_def_old
 ub_env = """#include <env/airoha/an758x.env>
 #include <env/airoha/an758x-ubi.env>
 loadaddr=0x90000000
-bootfile=ponwrt-airoha-an7581-econet-en7581-initramfs-recovery.itb
+bootfile=luminalwrt-airoha-an7581-econet_en7581-initramfs-recovery.itb
 bootfile_bl2=an7581-econet-en7581-preloader.bin
 bootfile_fip=an7581-econet-en7581-bl31-u-boot.fip
-bootfile_upg=ponwrt-airoha-an7581-econet-en7581-squashfs-sysupgrade.itb
+bootfile_upg=luminalwrt-airoha-an7581-econet_en7581-squashfs-sysupgrade.itb
 bootled_status=green:power
 bootmenu_title=U-Boot ECONET EN7581
 mtdids=nand0=nand0
@@ -315,8 +315,37 @@ econet_cfg = econet_cfg.replace(
     1,
 )
 
+# ---------------- rebrand: PonWrt -> LuminaWrt ----------------
+vmk_path = "include/version.mk"
+vmk_old = norm((PONWRT / vmk_path).read_text(encoding="utf-8"))
+vmk_new = (vmk_old
+    .replace('VERSION_DIST:=$(if $(VERSION_DIST),$(VERSION_DIST),PonWrt)',
+             'VERSION_DIST:=$(if $(VERSION_DIST),$(VERSION_DIST),LuminaWrt)')
+    .replace('VERSION_HOME_URL:=$(if $(VERSION_HOME_URL),$(VERSION_HOME_URL),https://github.com/pbs05/ponwrt)',
+             'VERSION_HOME_URL:=$(if $(VERSION_HOME_URL),$(VERSION_HOME_URL),https://github.com/qzkind/econet-en7581)')
+)
+assert vmk_new != vmk_old, "version.mk rebrand produced no change"
+
+cgen_path = "package/base-files/files/bin/config_generate"
+cgen_old = norm((PONWRT / cgen_path).read_text(encoding="utf-8"))
+cgen_new = cgen_old.replace(
+    "set system.@system[-1].hostname='ponwrt'",
+    "set system.@system[-1].hostname='LuminaWrt'")
+assert cgen_new != cgen_old, "config_generate hostname rebrand produced no change"
+
+rebrand_patch = (
+    "From: ECONET EN7581 port <local>\n"
+    "Subject: [PATCH] airoha: rebrand distribution from PonWrt to LuminaWrt\n\n"
+    "Rename the firmware distribution identifier and default hostname to\n"
+    "\"LuminaWrt\" (曜光) and point the homepage to the ECONET EN7581\n"
+    "packaging repository.\n\n"
+    "Signed-off-by: ECONET EN7581 port <local>\n\n"
+    + unified_file(vmk_path, vmk_old, vmk_new)
+    + unified_file(cgen_path, cgen_old, cgen_new)
+)
+
 # ---------------- workflow ----------------
-workflow = """name: Build ECONET EN7581 (PonWrt mainline)
+workflow = """name: Build ECONET EN7581 (LuminaWrt firmware)
 run-name: ECONET EN7581 cloud build ${{ github.run_number }}
 
 on:
@@ -333,7 +362,7 @@ concurrency:
 
 jobs:
   openwrt:
-    name: Build PonWrt ECONET EN7581 firmware
+    name: Build LuminaWrt ECONET EN7581 firmware
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -374,6 +403,12 @@ jobs:
           git apply --verbose ../econet/patches/0001-airoha-an7581-add-ECONET-EN7581-xPON-ONU.patch
           test -f target/linux/airoha/dts/an7581-econet-en7581.dts
           grep -q 'TARGET_DEVICES += econet_en7581' target/linux/airoha/image/an7581.mk
+
+      - name: Rebrand distribution (LuminaWrt)
+        working-directory: ponwrt
+        run: |
+          git apply --verbose ../econet/patches/0005-airoha-rebrand-PonWrt-to-LuminaWrt.patch
+          grep -q 'LuminaWrt' include/version.mk
 
       - name: Configure (ECONET only)
         working-directory: ponwrt
@@ -419,6 +454,11 @@ jobs:
         run: |
           git -C feeds/pon_userspace apply --verbose ../../../econet/patches/0004-airoha-ponctl-rust-toolchain-port.patch
 
+      - name: Patch luci-app-pon (ECONET customization)
+        working-directory: ponwrt
+        run: |
+          git -C feeds/pon_userspace apply --verbose ../../../econet/patches/0006-airoha-luci-app-pon-econet-customization.patch
+
       - name: Download sources
         working-directory: ponwrt
         run: make download -j"$(nproc)"
@@ -440,7 +480,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: econet-en7581-ponwrt
+          name: econet-en7581-luminalwrt
           path: out/*
           if-no-files-found: error
           retention-days: 14
@@ -499,6 +539,7 @@ for rel, content in [
     ("patches/0001-airoha-an7581-add-ECONET-EN7581-xPON-ONU.patch", ponwrt_patch),
     ("patches/0001-an7581-add-ECONET-EN7581-board.patch", uboot_patch),
     ("config/an7581-econet.config", econet_cfg),
+    ("patches/0005-airoha-rebrand-PonWrt-to-LuminaWrt.patch", rebrand_patch),
     (".github/workflows/build-econet-mainline.yml", workflow),
 ]:
     p = root / rel
