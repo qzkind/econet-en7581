@@ -85,7 +85,8 @@ device_block = """define Device/econet_en7581
 \tkmod-usb-core kmod-usb-xhci-mtk kmod-usb3 \\
 \tkmod-usb-storage kmod-usb-storage-uas usbutils \\
 \tblock-mount kmod-fs-ext4 kmod-fs-vfat kmod-fs-exfat \\
-\tkmod-nls-utf8
+\tkmod-nls-utf8 \\
+\tethtool
 endef
 TARGET_DEVICES += econet_en7581
 
@@ -458,6 +459,11 @@ jobs:
         working-directory: ponwrt
         run: |
           git -C feeds/pon_userspace apply --verbose ../../../econet/patches/0006-airoha-luci-app-pon-econet-customization.patch
+
+      - name: Patch luci-app-pon (FTTR daemons & 160 MHz wireless)
+        working-directory: ponwrt
+        run: |
+          git -C feeds/pon_userspace apply --verbose ../../../econet/patches/0007-airoha-luci-app-pon-econet-fttr-daemons.patch
 
       - name: Download sources
         working-directory: ponwrt

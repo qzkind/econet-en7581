@@ -112,6 +112,11 @@ jobs:
         run: |
           git -C feeds/pon_userspace apply --verbose ../../../econet/patches/0006-airoha-luci-app-pon-econet-customization.patch
 
+      - name: Patch luci-app-pon (FTTR daemons & 160 MHz wireless)
+        working-directory: ponwrt
+        run: |
+          git -C feeds/pon_userspace apply --verbose ../../../econet/patches/0007-airoha-luci-app-pon-econet-fttr-daemons.patch
+
       - name: Download sources
         working-directory: ponwrt
         run: make download -j"$(nproc)"

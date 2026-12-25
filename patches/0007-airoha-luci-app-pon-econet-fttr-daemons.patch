@@ -1,0 +1,923 @@
+diff --git a/airoha-ponctl/files/pon.init b/airoha-ponctl/files/pon.init
+index 7d3b176..600ec75 100755
+--- a/airoha-ponctl/files/pon.init
++++ b/airoha-ponctl/files/pon.init
+@@ -26,6 +26,12 @@ apply_line() {
+ 	/usr/sbin/ponctl --device "$device" identity set \
+ 		--serial "$serial" \
+ 		--registration-id "$registration"
++
++	# The PON line only starts from airoha_dev_open() -> pon_link_ops->start().
++	# Without this the interface stays DOWN, lifecycle=stopped and the frontend
++	# never arms burst TX, so a live fiber looks like "no optical signal".
++	/sbin/ip link set "$device" up 2>/dev/null || \
++		logger -t pon "failed to bring up $device"
+ }
+ 
+ apply_all_lines() {
+diff --git a/luci-app-pon/root/etc/config/services b/luci-app-pon/root/etc/config/services
+new file mode 100644
+index 0000000..1211580
+--- /dev/null
++++ b/luci-app-pon/root/etc/config/services
+@@ -0,0 +1,29 @@
++config service 'service_iptv'
++	option enabled '0'
++	option vlan '45'
++	option port 'lan2'
++	option igmp '1'
++
++config service 'service_voip'
++	option enabled '0'
++	option vlan '46'
++	option port 'lan3'
++	option igmp '0'
++
++config led 'led_usb'
++	option enabled '1'
++	option led 'mt76-phy0'
++	option trigger 'default-on'
++	option device 'fttr0'
++	option restore '0'
++
++config led 'led_fttr'
++	option enabled '1'
++	option led 'mt76-phy1'
++	option trigger 'netdev'
++	option device 'fttr0'
++	option restore '0'
++
++config slave 'slave'
++	option enabled '1'
++	option device 'fttr0'
+diff --git a/luci-app-pon/root/etc/config/wan-ha b/luci-app-pon/root/etc/config/wan-ha
+new file mode 100644
+index 0000000..c04a143
+--- /dev/null
++++ b/luci-app-pon/root/etc/config/wan-ha
+@@ -0,0 +1,21 @@
++config wan-ha 'main'
++	option enabled '1'
++	option multi_wan '1'
++	option protect_lan_clients '1'
++	option primary 'eth'
++	option check_interval '10'
++
++config link 'link_pon'
++	option enabled '1'
++	option interface 'wan_pon'
++	option proto 'pppoe'
++	option ifname 'pon0'
++	option vlan '41'
++	option username ''
++	option password ''
++
++config link 'link_eth'
++	option enabled '1'
++	option interface 'wan'
++	option proto 'dhcp'
++	option device 'lan1'
+diff --git a/luci-app-pon/root/etc/init.d/fttr b/luci-app-pon/root/etc/init.d/fttr
+new file mode 100755
+index 0000000..2c4be8b
+--- /dev/null
++++ b/luci-app-pon/root/etc/init.d/fttr
+@@ -0,0 +1,16 @@
++#!/bin/sh /etc/rc.common
++# 下联光（FTTR）开机应用已保存的兼容角色
++# SPDX-License-Identifier: GPL-2.0-only
++START=95
++USE_PROCD=1
++
++start_service() {
++	[ -f /etc/config/fttr ] || return 0
++	local role
++	role=$(uci -q get fttr.main.role || echo off)
++	[ "$role" = off ] && return 0
++	/usr/bin/fttr-ctl "$role" >/dev/null 2>&1 || true
++}
++
++reload_service() { start_service; }
++service_triggers() { procd_add_reload_trigger fttr; }
+diff --git a/luci-app-pon/root/etc/init.d/pon-led b/luci-app-pon/root/etc/init.d/pon-led
+new file mode 100755
+index 0000000..f85e894
+--- /dev/null
++++ b/luci-app-pon/root/etc/init.d/pon-led
+@@ -0,0 +1,19 @@
++#!/bin/sh /etc/rc.common
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# 面板光信号指示灯自适应：
++#   无光(LOS) -> 红灯慢闪告警
++#   有光      -> 红灯熄灭（内核 pon0-los 事件式），由绿灯表达注册/上线状态
++# 修复旧 rc.local 中 pon-led apply 把红灯永久设成 timer 的问题。
++
++START=98
++USE_PROCD=1
++
++start_service() {
++	procd_open_instance
++	procd_set_param command /usr/bin/pon-led auto
++	procd_set_param respawn 3600 5 5
++	procd_set_param stdout 1
++	procd_set_param stderr 1
++	procd_close_instance
++}
+diff --git a/luci-app-pon/root/etc/init.d/services b/luci-app-pon/root/etc/init.d/services
+new file mode 100755
+index 0000000..7992c3f
+--- /dev/null
++++ b/luci-app-pon/root/etc/init.d/services
+@@ -0,0 +1,11 @@
++#!/bin/sh /etc/rc.common
++# 开机应用 IPTV / 语音 VLAN 桥与 USB / FTTR 指示灯映射
++START=98
++
++start() {
++	/usr/bin/service-ctl apply >/dev/null 2>&1
++}
++
++restart() {
++	start
++}
+diff --git a/luci-app-pon/root/etc/init.d/wan-ha b/luci-app-pon/root/etc/init.d/wan-ha
+new file mode 100755
+index 0000000..c2bce67
+--- /dev/null
++++ b/luci-app-pon/root/etc/init.d/wan-ha
+@@ -0,0 +1,12 @@
++#!/bin/sh /etc/rc.common
++# 主备双 WAN：开机应用配置并启动状态守护（按接口 up 判定主备）
++START=99
++USE_PROCD=1
++
++start_service() {
++	/usr/bin/wan-ha apply >/dev/null 2>&1
++	procd_open_instance
++	procd_set_param command /usr/bin/wan-ha daemon
++	procd_set_param respawn 3600 5 0
++	procd_close_instance
++}
+diff --git a/luci-app-pon/root/etc/uci-defaults/99-econet-wifi-he160 b/luci-app-pon/root/etc/uci-defaults/99-econet-wifi-he160
+new file mode 100755
+index 0000000..02f1f8d
+--- /dev/null
++++ b/luci-app-pon/root/etc/uci-defaults/99-econet-wifi-he160
+@@ -0,0 +1,7 @@
++#!/bin/sh
++# ECONET EN7581: default 5 GHz radio bandwidth to HE160 (MT7916 supports 160 MHz)
++for sec in $(uci show wireless 2>/dev/null | grep "\.band='5g'" | cut -d. -f1-2 | sort -u); do
++	uci set "$sec.htmode=HE160"
++done
++uci commit wireless
++exit 0
+diff --git a/luci-app-pon/root/usr/bin/fttr-ctl b/luci-app-pon/root/usr/bin/fttr-ctl
+new file mode 100755
+index 0000000..7a35ac4
+--- /dev/null
++++ b/luci-app-pon/root/usr/bin/fttr-ctl
+@@ -0,0 +1,89 @@
++#!/bin/sh
++# fttr-ctl - 下联光（FTTR 从猫光口）兼容配置
++# 用法: fttr-ctl {status|lan|standalone [IP/掩码]|wan|off}
++# 硬件: fttr0 = DTS ethernet@4/ethernet-port@1, 2500base-x fixed-link,
++#       PCS = usb_pcs（原厂 fttr_olt_sel=4 / serdes_usb1=11，USB HSGMII 下联）
++# 注意: 上游 PonWrt 明确把 fttr0 留在 LAN 桥之外（角色未实机确认），
++#       本脚本提供可选兼容模式，不改动上联 WAN 与 PON 配置。
++set -e
++
++DEV=fttr0
++CFG=/etc/config/fttr
++[ -f "$CFG" ] || cat > "$CFG" <<'EOF'
++config fttr 'main'
++	option enabled '0'
++	option role 'off'
++	option device 'fttr0'
++	option proto 'static'
++	option ipaddr '192.168.2.1/24'
++EOF
++
++BR=$(uci show network 2>/dev/null | grep -E '^network\.@device\[[0-9]+\]\.type=.bridge.' | cut -d. -f1-2 | head -1)
++
++strip_fttr() {
++	local out='' p
++	for p in $(uci -q get "$BR.ports" 2>/dev/null); do
++		[ "$p" = "$DEV" ] || out="$out $p"
++	done
++	uci set "$BR.ports=${out# }"
++}
++drop_iface() {
++	uci -q delete network.fttr 2>/dev/null || true
++}
++set_role() {
++	uci set fttr.main.role="$1"
++	uci set fttr.main.enabled="$([ "$1" = off ] && echo 0 || echo 1)"
++	uci commit fttr
++}
++
++status() {
++	CAR=$(cat /sys/class/net/$DEV/carrier 2>/dev/null || echo '')
++	OPER=$(cat /sys/class/net/$DEV/operstate 2>/dev/null || echo '')
++	printf '=== 下联光 (FTTR) ===\n'
++	printf '  接口        : %s  (%s)\n' "$DEV" "$(cat /sys/class/net/$DEV/uevent | grep OF_FULLNAME | cut -d= -f2)"
++	printf '  能力        : %s / %s / fixed-link 2500\n' \
++		"$(ethtool $DEV 2>/dev/null | grep -m1 'Supported link modes' | sed 's/.*: *//')" \
++		"$(cat /sys/firmware/devicetree/base/soc/ethernet@1fb50000/ethernet@4/ethernet-port@1/phy-mode 2>/dev/null | tr -d '\0')"
++	printf '  PCS         : usb_pcs（USB HSGMII；原厂 fttr_olt_sel=4 / serdes_usb1=11）\n'
++	printf '  载波/状态   : %s / %s\n' "${CAR:-无}" "$OPER"
++	printf '  MAC         : %s\n' "$(cat /sys/class/net/$DEV/address 2>/dev/null)"
++	printf '  收发包      : rx=%s tx=%s\n' \
++		"$(cat /sys/class/net/$DEV/statistics/rx_packets)" "$(cat /sys/class/net/$DEV/statistics/tx_packets)"
++	printf '  桥内        : %s\n' "$(case " $(uci -q get "$BR.ports") " in *" $DEV "*) echo yes;; *) echo no;; esac)"
++	printf '  配置角色    : %s (enabled=%s, proto=%s, ipaddr=%s)\n' \
++		"$(uci -q get fttr.main.role)" "$(uci -q get fttr.main.enabled)" \
++		"$(uci -q get fttr.main.proto)" "$(uci -q get fttr.main.ipaddr)"
++	printf '  独立接口    : %s\n' "$(uci -q get network.fttr.device || echo '无')"
++	printf '  说明        : 需接上 FTTR 从光猫/光模块并让 USB HSGMII PCS 建链，fttr0 才会 up\n'
++}
++
++case "$1" in
++  status|'')
++	status; exit 0 ;;
++  off)
++	strip_fttr; drop_iface; set_role off ;;
++  lan)
++	strip_fttr; drop_iface
++	P=$(uci -q get "$BR.ports" 2>/dev/null)
++	uci set "$BR.ports=${P:+$P }$DEV"
++	set_role lan ;;
++  standalone)
++	strip_fttr; drop_iface
++	[ -n "$2" ] && uci set fttr.main.ipaddr="$2"
++	uci set network.fttr=interface
++	uci set network.fttr.device="$DEV"
++	uci set network.fttr.proto="$(uci -q get fttr.main.proto || echo static)"
++	[ "$(uci -q get fttr.main.proto)" = dhcp ] || uci set network.fttr.ipaddr="$(uci -q get fttr.main.ipaddr)"
++	set_role standalone ;;
++  wan)
++	strip_fttr; drop_iface
++	uci set network.wan.device="$DEV"
++	set_role wan ;;
++  *) echo "usage: fttr-ctl {status|lan|standalone [IP/掩码]|wan|off}"; exit 1 ;;
++esac
++
++uci commit network
++ubus call network reload >/dev/null 2>&1 || /etc/init.d/network reload
++sleep 2
++echo "--- applied: $1 ---"
++status
+diff --git a/luci-app-pon/root/usr/bin/pon-led b/luci-app-pon/root/usr/bin/pon-led
+new file mode 100755
+index 0000000..d0c9a4d
+--- /dev/null
++++ b/luci-app-pon/root/usr/bin/pon-led
+@@ -0,0 +1,93 @@
++#!/bin/sh
++# pon-led - 面板指示灯调整 (ECONET EN7581 / PonWrt)
++# 用法: pon-led {status|apply|event|los-blink|off|wlan|lan|auto}
++#
++# 语义（与运营商光猫一致）：
++#   红灯 = 光信号告警(LOS)：无光才慢闪；有光立即熄灭，不应再闪
++#   绿灯 wan = 注册状态：pon0-registration 内核事件式
++#   绿灯 wan-online = 已注册上线：pon0-online 内核事件式
++
++RED=/sys/class/leds/red:wan
++WLAN=/sys/class/leds/green:wlan
++GWAN=/sys/class/leds/green:wan
++GONLINE=/sys/class/leds/green:wan-online
++
++set_led() { [ -f "$1/trigger" ] && echo "$2" > "$1/trigger" 2>/dev/null; }
++
++cur_trigger() { grep -o '\[[^]]*\]' "$1/trigger" 2>/dev/null | tr -d '[]'; }
++
++optical_present() {
++	[ "$(ponctl status --json 2>/dev/null | jsonfilter -e '@.line.optical_signal' 2>/dev/null)" = "true" ]
++}
++
++lan_leds() {
++	for spec in 0f:lan-1:lan1 0a:lan-2:lan2 0b:lan-3:lan3 0c:lan-4:lan4; do
++		a=${spec%%:*}; r=${spec#*:}; n=${r%%:*}; dev=${r##*:}
++		D=/sys/class/leds/mt7530-0:$a:green:$n
++		[ -d "$D" ] || continue
++		echo netdev > "$D/trigger" 2>/dev/null
++		echo "$dev" > "$D/device_name" 2>/dev/null
++		echo 1 > "$D/link" 2>/dev/null
++		echo 1 > "$D/tx" 2>/dev/null
++		echo 1 > "$D/rx" 2>/dev/null
++		echo 50 > "$D/interval" 2>/dev/null
++	done
++	echo "网口灯: 4 口均绑定 netdev (link+tx/rx)"
++}
++
++# 无光告警：红灯慢闪
++los_blink() {
++	echo timer > "$RED/trigger" 2>/dev/null
++	echo 400 > "$RED/delay_on" 2>/dev/null
++	echo 400 > "$RED/delay_off" 2>/dev/null
++	echo "红灯: 无光闪烁 (400ms/400ms)"
++}
++
++# 有光：红灯交由内核 LOS 事件控制，LOS=0 时熄灭，不再闪
++event_mode() {
++	set_led "$RED" pon0-los
++	set_led "$GWAN" pon0-registration
++	set_led "$GONLINE" pon0-online
++	echo "红灯: 内核 LOS 事件式 (有光即灭), 绿灯: registration / online"
++}
++
++wlan_led() {
++	set_led "$WLAN" phy0tpt
++	echo "WiFi 灯: 绑定 phy0tpt (2.4G 流量闪烁)"
++}
++
++# 自适应守护：无光闪红灯；有光切回事件式红灯熄灭
++auto_mode() {
++	while :; do
++		cur=$(cur_trigger "$RED")
++		if optical_present; then
++			[ "$cur" = pon0-los ] || event_mode >/dev/null
++		else
++			[ "$cur" = timer ] || los_blink >/dev/null
++		fi
++		sleep 3
++	done
++}
++
++status() {
++	echo "=== 面板 LED ==="
++	for d in /sys/class/leds/*/; do
++		printf '%-38s %-22s b=%s\n' "$(basename "$d")" "$(cur_trigger "$d")" "$(cat "$d/brightness" 2>/dev/null)"
++	done
++	echo "=== 光信号 ==="
++	if optical_present; then echo "有光 (红灯应熄灭)"; else echo "无光 (红灯慢闪告警)"; fi
++	echo "=== 网口载波 ==="
++	for i in lan1 lan2 lan3 lan4; do printf '%s=%s ' "$i" "$(cat /sys/class/net/$i/carrier 2>/dev/null)"; done; echo
++}
++
++case "$1" in
++	status) status;;
++	apply) event_mode; wlan_led; lan_leds;;
++	event) event_mode;;
++	los-blink) los_blink;;
++	off) set_led "$RED" none; echo 0 > "$RED/brightness"; echo "红灯: 关闭";;
++	wlan) wlan_led;;
++	lan) lan_leds;;
++	auto) auto_mode;;
++	*) echo "用法: pon-led {status|apply|event|los-blink|off|wlan|lan|auto}"; exit 1;;
++esac
+diff --git a/luci-app-pon/root/usr/bin/service-ctl b/luci-app-pon/root/usr/bin/service-ctl
+new file mode 100755
+index 0000000..2e33b12
+--- /dev/null
++++ b/luci-app-pon/root/usr/bin/service-ctl
+@@ -0,0 +1,189 @@
++#!/bin/sh
++# service-ctl - IPTV / 语音 / USB 指示 / FTTR 下行指示 / FTTR 子猫 统一配置与状态
++# usage: service-ctl {status|apply|set|led}
++C=services
++j() { printf '%s' "$1" | sed 's/\\/\\\\/g;s/"/\\"/g'; }
++sc() { uci -q get "$C.$1" 2>/dev/null; }
++
++usb_json() {
++	BOUND=no; [ -e /sys/bus/platform/devices/1fad0000.usb/driver ] && BOUND=yes
++	NDEV=$(ls /sys/bus/usb/devices/ 2>/dev/null | wc -l)
++	BLK=$(sed -n 's/^ *[0-9]* *[0-9]* *[0-9]* \(sd[a-z][0-9]*\)$/\1/p' /proc/partitions 2>/dev/null | tr '\n' ',' | sed 's/,$//')
++	MODS=$(find /lib/modules -iname '*xhci*' -o -iname '*usb-storage*' -o -iname '*usb-ledtrig*' 2>/dev/null | head -6 | tr '\n' ',' | sed 's/,$//')
++	NEED='kmod-usb-core kmod-usb-xhci-hcd kmod-usb-xhci-mtk kmod-usb3 kmod-usb-storage kmod-usb-storage-uas kmod-usb-ledtrig-usbport kmod-scsi-core kmod-nls-base'
++	MISS=''
++	for m in $NEED; do apk list --installed "$m" 2>/dev/null | grep -q . || MISS="$MISS $m"; done
++	MISS=${MISS# }
++	if [ "$BOUND" = yes ]; then
++		NOTE='USB 主机控制器已绑定驱动'
++	elif [ -n "$MISS" ]; then
++		NOTE="控制器 status=okay 但缺 $(echo $MISS | wc -w) 个内核模块包；云编译 config 已把全部 USB kmod 设为 =m，把产出的 packages/*.apk 装上即可（无需重刷固件）"
++	else
++		NOTE='模块齐全但控制器未绑定，检查 usb0 设备树与 xhci-mtk 驱动'
++	fi
++	printf '{"controller":"1fad0000.usb (mediatek,mtk-xhci)","bound":"%s","devices":"%s","blocks":"%s","modules":"%s","needed":"%s","missing":"%s","note":"%s"}' \
++		"$BOUND" "$(j "$NDEV")" "$(j "$BLK")" "$(j "$MODS")" "$(j "$NEED")" "$(j "$MISS")" "$(j "$NOTE")"
++}
++
++led_json() {
++	printf '['; n=0
++	for d in /sys/class/leds/*; do
++		[ -d "$d" ] || continue
++		[ $n = 0 ] || printf ','; n=1
++		N=$(basename "$d")
++		T=$(grep -o '\[[^]]*\]' "$d/trigger" 2>/dev/null | tr -d '[]')
++		ROLE=''
++		[ "$(sc led_usb.led)" = "$N" ] && [ "$(sc led_usb.enabled)" = 1 ] && ROLE=USB指示
++		[ "$(sc led_fttr.led)" = "$N" ] && [ "$(sc led_fttr.enabled)" = 1 ] && ROLE=FTTR下行指示
++		printf '{"name":"%s","trigger":"%s","brightness":"%s","device_name":"%s","mode":"%s","link":"%s","tx":"%s","rx":"%s","role":"%s"}' \
++			"$(j "$N")" "$(j "$T")" "$(j "$(cat $d/brightness 2>/dev/null)")" \
++			"$(j "$(cat $d/device_name 2>/dev/null)")" "$(j "$(cat $d/mode 2>/dev/null)")" \
++			"$(j "$(cat $d/link 2>/dev/null)")" "$(j "$(cat $d/tx 2>/dev/null)")" "$(j "$(cat $d/rx 2>/dev/null)")" \
++			"$(j "$ROLE")"
++	done
++	printf ']'
++}
++
++slave_json() {
++	DEV=$(sc slave.device); [ -n "$DEV" ] || DEV=fttr0
++	CAR=$(cat /sys/class/net/$DEV/carrier 2>/dev/null)
++	OPS=$(cat /sys/class/net/$DEV/operstate 2>/dev/null)
++	SPD=$(ethtool $DEV 2>/dev/null | grep -m1 'Speed:' | awk '{print $2}')
++	RX=$(cat /sys/class/net/$DEV/statistics/rx_packets 2>/dev/null)
++	TX=$(cat /sys/class/net/$DEV/statistics/tx_packets 2>/dev/null)
++	FDB=$(bridge fdb show 2>/dev/null | grep "dev $DEV " | grep -v permanent | awk '{print $1}' | sort -u | tr '\n' ',' | sed 's/,$//')
++	LEASES=$(awk '{print $2"@"$3}' /tmp/dhcp.leases 2>/dev/null | tr '\n' ',' | sed 's/,$//')
++	FDCNT=$(bridge fdb show 2>/dev/null | grep "dev $DEV " | grep -v permanent | awk '{print $1}' | sort -u | wc -l)
++	P=$(uci -q get network.@device[0].ports 2>/dev/null); INBR=no
++	case " $P " in *" $DEV "*) INBR=yes;; esac
++	# 下联光诊断：fixed-link 只保证 MAC 侧 up，真实从猫需 OLT 侧下行帧
++	if [ "$RX" = "0" ] || [ -z "$RX" ]; then
++		DIAG='未收到任何来自子猫的帧（rx=0）：母猫已在发 HSGMII 帧，但对端不回。原因：本机下联光是 USB1 SerDes → FTTR FPGA/OLT 侧（原厂 fttr_olt_sel=4），开源驱动只把它当普通 2500base-x 以太网，缺少 OLT 侧发现/管理协议，子猫因此 LOS 闪、无法注册。需原厂 FTTR 栈或 FPGA 固件，运行时无法补齐。'
++		STATE='no-slave'
++	elif [ "$FDCNT" -gt 0 ]; then
++		DIAG='已学到子猫侧 MAC，下联光双向通信正常。'
++		STATE='online'
++	else
++		DIAG='有接收帧但尚未学到子猫 MAC，继续观察 FDB。'
++		STATE='syncing'
++	fi
++	printf '{"device":"%s","role":"%s","carrier":"%s","operstate":"%s","speed":"%s","rx":"%s","tx":"%s","fdb":"%s","leases":"%s","in_bridge":"%s","fdb_count":"%s","state":"%s","diag":"%s"}' \
++		"$(j "$DEV")" "$(j "$(uci -q get fttr.main.role 2>/dev/null)")" "$(j "$CAR")" "$(j "$OPS")" "$(j "$SPD")" \
++		"$(j "$RX")" "$(j "$TX")" "$(j "$FDB")" "$(j "$LEASES")" "$INBR" "$(j "$FDCNT")" \
++		"$STATE" "$(j "$DIAG")"
++}
++
++svc_json() {
++	printf '['; n=0
++	for s in iptv voip; do
++		[ $n = 0 ] || printf ','; n=1
++		EN=$(sc service_$s.enabled); VLAN=$(sc service_$s.vlan); PORT=$(sc service_$s.port)
++		BR=br-$s; IF=pon0.$VLAN
++		UP=no; ip link show $BR >/dev/null 2>&1 && UP=yes
++		P=$(uci -q get network.@device[0].ports 2>/dev/null); INBR=no
++		case " $P " in *" $PORT "*) INBR=yes;; esac
++		printf '{"id":"%s","enabled":"%s","vlan":"%s","port":"%s","igmp":"%s","bridge":"%s","uplink":"%s","up":"%s","port_in_bridge":"%s"}' \
++			"$(j "$s")" "$(j "$EN")" "$(j "$VLAN")" "$(j "$PORT")" "$(j "$(sc service_$s.igmp)")" \
++			"$(j "$BR")" "$(j "$IF")" "$UP" "$INBR"
++	done
++	printf ']'
++}
++
++apply_svc() {
++	s=$1; EN=$(sc service_$s.enabled)
++	VLAN=$(sc service_$s.vlan); PORT=$(sc service_$s.port); BR=br-$s; IF=pon0.$VLAN
++	uci -q delete network.sv_$s
++	uci -q delete network.sv_${s}_dev
++	uci -q delete network.br_$s
++	uci -q delete network.$s
++	for d in $(uci show network 2>/dev/null | grep -E "^network\.@device\[[0-9]+\]\.name='$IF'$" | cut -d. -f1-2); do uci -q delete "$d"; done
++	# 端口先放回 LAN 桥
++	BRDEV=$(uci show network | grep -E '^network\.@device\[[0-9]+\]\.type=.bridge.' | cut -d. -f1-2 | head -1)
++	P=$(uci -q get $BRDEV.ports); case " $P " in *" $PORT "*) ;; *) uci set "$BRDEV.ports=$P $PORT" ;; esac
++	if [ "$EN" = 1 ]; then
++		uci set network.sv_${s}_dev=device
++		uci set network.sv_${s}_dev.name="$IF"
++		uci set network.sv_${s}_dev.type=8021q
++		uci set network.sv_${s}_dev.ifname=pon0
++		uci set network.sv_${s}_dev.vid="$VLAN"
++		uci set network.br_$s=device
++		uci set network.br_$s.name="$BR"
++		uci set network.br_$s.type=bridge
++		uci set network.br_$s.ports="$IF $PORT"
++		[ "$(sc service_$s.igmp)" = 1 ] && uci set network.br_$s.igmp_snooping=1
++		uci set network.$s=interface
++		uci set network.$s.device="$BR"
++		uci set network.$s.proto=none
++		# 从 LAN 桥移除该口
++		NP=$(uci -q get $BRDEV.ports | tr ' ' '\n' | grep -v "^$PORT$" | tr '\n' ' ')
++		uci set "$BRDEV.ports=${NP% }"
++	fi
++	uci commit network
++	ubus call network reload >/dev/null 2>&1
++}
++
++apply_led() {
++	k=$1; EN=$(sc led_$k.enabled); L=$(sc led_$k.led); T=$(sc led_$k.trigger)
++	[ -n "$L" ] || return
++	D=/sys/class/leds/$L; [ -d "$D" ] || return
++	if [ "$EN" != 1 ]; then [ "$(sc led_$k.restore)" = 1 ] && echo none > $D/trigger 2>/dev/null; return; fi
++	DEV=$(sc led_$k.device); [ -n "$DEV" ] || DEV=fttr0
++	case "$T" in
++		netdev)
++			echo netdev > $D/trigger 2>/dev/null
++			echo "$DEV" > $D/device_name 2>/dev/null
++			# netdev trigger 的 link/tx/rx 是可写位；mode 是只读，不能写
++			echo 1 > $D/link 2>/dev/null
++			echo 1 > $D/tx 2>/dev/null
++			echo 1 > $D/rx 2>/dev/null ;;
++		usbport)
++			echo usbport > $D/trigger 2>/dev/null
++			P=$(sc led_$k.ports)
++			[ -n "$P" ] && echo "$P" > $D/ports 2>/dev/null ;;
++		timer)
++			echo timer > $D/trigger 2>/dev/null
++			ON=$(sc led_$k.delay_on); OFF=$(sc led_$k.delay_off)
++			echo "${ON:-400}" > $D/delay_on 2>/dev/null
++			echo "${OFF:-400}" > $D/delay_off 2>/dev/null ;;
++		*) echo "$T" > $D/trigger 2>/dev/null ;;
++	esac
++}
++
++apply() { apply_svc iptv; apply_svc voip; apply_led usb; apply_led fttr; echo applied; }
++
++case "$1" in
++	status)
++		printf '{"services":'; svc_json
++		printf ',"usb":'; usb_json
++		printf ',"leds":'; led_json
++		printf ',"slave":'; slave_json
++		printf '}\n' ;;
++	apply) apply ;;
++	set)
++		K=$2; V=$3
++		case "$K" in
++			service_iptv.*|service_voip.*|led_usb.*|led_fttr.*|slave.*) ;;
++			*) echo "denied: $K"; exit 1;; esac
++		case "$K" in
++			*.enabled|*.igmp|*.restore) case "$V" in 0|1) ;; *) echo "bad flag"; exit 1;; esac ;;
++			service_*.vlan|led_*.delay_on|led_*.delay_off) case "$V" in ''|*[!0-9]*) echo "bad number"; exit 1;; esac ;;
++			service_*.port) case "$V" in lan1|lan2|lan3|lan4|fttr0|none) ;; *) echo "bad port"; exit 1;; esac ;;
++			led_*.trigger) case "$V" in none|timer|heartbeat|default-on|netdev|usbport|pon0-registration|pon0-los|pon0-online|phy0tpt|phy1tpt|phy0rx|phy0tx|phy1rx|phy1tx) ;; *) echo "bad trigger"; exit 1;; esac ;;
++			led_*.device) case "$V" in fttr0|pon0|lan1|lan2|lan3|lan4|br-lan|eth0) ;; *) echo "bad device"; exit 1;; esac ;;
++			led_*.ports|led_*.led) case "$V" in *'`'*|*'"'*|*'\'*|*';'*|*'|'*) echo "bad value"; exit 1;; esac ;;
++		esac
++		uci set "$C.$K=$V"; uci commit "$C"; apply ;;
++	led)
++		k=$2; ledname=$3; trig=$4
++		case "$k" in usb|fttr) ;; *) echo "usage: service-ctl led {usb|fttr} <led|off> [trigger]"; exit 1;; esac
++		if [ "$ledname" = off ]; then uci set "$C.led_$k.enabled=0"; else
++			[ -d /sys/class/leds/$ledname ] || { echo "no such led"; exit 1; }
++			other=fttr; [ "$k" = fttr ] && other=usb
++			[ "$(sc led_$other.led)" = "$ledname" ] && [ "$(sc led_$other.enabled)" = 1 ] && \
++				{ echo "conflict: $ledname 已被 $other 指示占用，请先停用或换一个灯"; exit 1; }
++			uci set "$C.led_$k.led=$ledname"; uci set "$C.led_$k.enabled=1"
++			[ -n "$trig" ] && uci set "$C.led_$k.trigger=$trig"
++		fi
++		uci commit "$C"; apply_led "$k"; echo "led $k -> $(sc led_$k.led) ($(sc led_$k.trigger))" ;;
++	*) echo "usage: service-ctl {status|apply|set|led}"; exit 1;;
++esac
+diff --git a/luci-app-pon/root/usr/bin/wan-ha b/luci-app-pon/root/usr/bin/wan-ha
+new file mode 100755
+index 0000000..1ffe4d4
+--- /dev/null
++++ b/luci-app-pon/root/usr/bin/wan-ha
+@@ -0,0 +1,294 @@
++#!/bin/sh
++# wan-ha - 可配置单/多 WAN（光口 PPPoE / 电口 DHCP）+ 端口角色自动维护
++# 判定原则：接口 up 且拿到地址即视为可用（宽带欠费时不通公网属正常，不做 ping 切换）
++# 端口原则：被 WAN 使用的电口自动移出 br-lan，其余电口一律恢复为 LAN 口上网；
++#           fttr0（FTTR 从猫下联光）保留在 br-lan，其流量默认跟随主 WAN 出口。
++# usage: wan-ha {apply|status|set|switch|daemon|check|ports}
++C=wan-ha
++STATE=/tmp/wan-ha.state
++PORTS='lan1 lan2 lan3 lan4'
++
++cfg() { uci -q get "$C.$1" 2>/dev/null; }
++link() { cfg "link_$1.$2"; }
++j() { printf '%s' "$1" | sed 's/\\/\\\\/g;s/"/\\"/g'; }
++iface() { link "$1" interface; }
++
++primary() { p=$(cfg main.primary); case "$p" in pon|eth) printf '%s' "$p";; *) printf 'pon';; esac; }
++multi() { [ "$(cfg main.multi_wan)" = 0 ] && printf '0' || printf '1'; }
++
++# 电口链路使用的物理口；none / 空 / 非法值 => 空
++eth_port() {
++	d=$(link eth device)
++	case " $PORTS " in *" $d "*) printf '%s' "$d";; esac
++}
++
++# 光口链路的 VLAN 子接口
++pon_port() {
++	n=$(link pon ifname); v=$(link pon vlan)
++	[ -n "$n" ] || n=pon0
++	[ -n "$v" ] || v=41
++	printf '%s.%s' "$n" "$v"
++}
++
++# 当前启用的链路：单 WAN 时只留主线，多 WAN 时留两条（电口未选则跳过）
++links() {
++	p=$(primary)
++	if [ "$(multi)" = 1 ]; then
++		for l in pon eth; do
++			[ "$(link $l enabled)" = 1 ] || continue
++			[ "$l" = eth ] && [ -z "$(eth_port)" ] && continue
++			printf '%s ' "$l"
++		done
++	else
++		if [ "$p" = eth ] && [ -z "$(eth_port)" ]; then :; else printf '%s ' "$p"; fi
++	fi
++}
++
++# 业务 VLAN 占用的 LAN 口（IPTV / 语音启用时不能回 LAN 桥，也不能被选作 WAN 口）
++svc_ports() {
++	for s in iptv voip; do
++		[ "$(uci -q get services.service_$s.enabled 2>/dev/null)" = 1 ] || continue
++		p=$(uci -q get services.service_$s.port 2>/dev/null)
++		case " $PORTS " in *" $p "*) printf '%s ' "$p";; esac
++	done
++}
++
++br_section() {
++	uci show network 2>/dev/null | grep -E "^network\.@device\[[0-9]+\]\.name='br-lan'$" | cut -d. -f1-2 | head -1
++}
++
++lan_ports() { b=$(br_section); [ -n "$b" ] && uci -q get "$b.ports" 2>/dev/null; }
++wan_ports() { for l in $(links); do [ "$l" = eth ] && eth_port; done; }
++
++# 实际主线：配置里的 primary 若已不在启用链路中，退到第一条可用链路（只读）
++eff_primary() {
++	p=$(primary); L=$(links)
++	for l in $L; do [ "$l" = "$p" ] && { printf '%s' "$p"; return; }; done
++	for l in $L; do printf '%s' "$l"; return; done
++	printf '%s' "$p"
++}
++
++# 配置自愈：main.primary 必须指向一条启用的链路，否则自动改写
++normalize() {
++	P=$(primary); L=$(links); ok=0
++	for l in $L; do [ "$l" = "$P" ] && ok=1; done
++	[ "$ok" = 1 ] && return 0
++	NP=''
++	for l in $L; do NP=$l; break; done
++	[ -n "$NP" ] || return 0
++	uci set "$C.main.primary=$NP"; uci commit "$C"
++}
++
++# 端口角色同步：WAN 口移出 br-lan，其余电口全部恢复为 LAN 口（保留 fttr0 等非电口成员）
++sync_bridge() {
++	BR=$(br_section); [ -n "$BR" ] || return 0
++	CUR=$(uci -q get "$BR.ports" 2>/dev/null)
++	WP=$(wan_ports)
++	SP=$(svc_ports)
++	OUT=''
++	for p in $CUR; do
++		case " $PORTS " in *" $p "*) continue;; esac
++		case " $OUT " in *" $p "*) ;; *) OUT="$OUT $p";; esac
++	done
++	for p in $PORTS; do
++		[ "$p" = "$WP" ] && continue
++		case " $SP " in *" $p "*) continue;; esac
++		case " $OUT " in *" $p "*) ;; *) OUT="$OUT $p";; esac
++	done
++	uci set "$BR.ports=${OUT# }"
++}
++
++apply() {
++	normalize
++	P=$(primary); M=$(multi); L=$(links)
++	uci -q delete network.wan_pon
++	uci -q delete network.pon_vlan
++	uci -q delete network.wan
++	for d in $(uci show network 2>/dev/null | grep -E "^network\.@device\[[0-9]+\]\.ifname='pon0'$" | cut -d. -f1-2); do
++		uci -q delete "$d"
++	done
++
++	for l in $L; do
++		[ "$l" = "$P" ] && MT=10 || MT=20
++		if [ "$l" = pon ]; then
++			IFN=$(link pon ifname); [ -n "$IFN" ] || IFN=pon0
++			VLAN=$(link pon vlan); [ -n "$VLAN" ] || VLAN=41
++			uci set network.pon_vlan=device
++			uci set network.pon_vlan.name="$IFN.$VLAN"
++			uci set network.pon_vlan.type=8021q
++			uci set network.pon_vlan.ifname="$IFN"
++			uci set network.pon_vlan.vid="$VLAN"
++			uci set network.pon_vlan.mtu=1500
++			uci set network.wan_pon=interface
++			uci set network.wan_pon.device="$IFN.$VLAN"
++			uci set network.wan_pon.proto=pppoe
++			uci set network.wan_pon.username="$(link pon username)"
++			uci set network.wan_pon.password="$(link pon password)"
++			uci set network.wan_pon.ipv6=0
++			uci set network.wan_pon.metric="$MT"
++		else
++			uci set network.wan=interface
++			uci set network.wan.device="$(eth_port)"
++			uci set network.wan.proto=dhcp
++			uci set network.wan.ipv6=0
++			uci set network.wan.metric="$MT"
++		fi
++	done
++
++	sync_bridge
++	uci commit network
++
++	for z in $(uci show firewall 2>/dev/null | grep -E "^firewall\.@zone\[[0-9]+\]\.name='wan'$" | cut -d. -f1-2); do
++		uci -q delete "$z.network"
++		for l in $L; do uci add_list "$z.network=$(iface $l)"; done
++		uci add_list "$z.network=wan6"
++	done
++	uci commit firewall
++	ubus call network reload >/dev/null 2>&1
++	/etc/init.d/firewall reload >/dev/null 2>&1
++	[ "$M" = 1 ] && MODE=multi || MODE=single
++	echo "applied: mode=$MODE primary=$P links=$(echo $L | tr ' ' ',') wan_port=$(wan_ports) lan_ports=$(lan_ports)"
++}
++
++link_json() {
++	l=$1; I=$(iface $l)
++	if [ "$l" = pon ]; then PORT=$(pon_port); else PORT=$(eth_port); fi
++	UP=$(ifstatus "$I" 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null); [ -n "$UP" ] || UP=false
++	IP=$(ifstatus "$I" 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)
++	GW=$(ifstatus "$I" 2>/dev/null | jsonfilter -e '@["route"][0].nexthop' 2>/dev/null)
++	DNS=$(ifstatus "$I" 2>/dev/null | jsonfilter -e '@["dns-server"][*]' 2>/dev/null | tr '\n' ',' | sed 's/,$//')
++	L3=$(ifstatus "$I" 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)
++	M=$(ifstatus "$I" 2>/dev/null | jsonfilter -e '@.metric' 2>/dev/null); [ -n "$M" ] || M='-'
++	[ "$l" = "$PRIMARY" ] && ROLE=主用 || ROLE=备用
++	printf '{"id":"%s","role":"%s","iface":"%s","port":"%s","proto":"%s","enabled":"%s","up":"%s","ip":"%s","gw":"%s","dns":"%s","l3":"%s","metric":"%s","device":"%s","vlan":"%s","username":"%s","password":"%s"}' \
++		"$(j "$l")" "$ROLE" "$(j "$I")" "$(j "$PORT")" "$(j "$(link $l proto)")" "$(j "$(link $l enabled)")" \
++		"$(j "$UP")" "$(j "$IP")" "$(j "$GW")" "$(j "$DNS")" "$(j "$L3")" "$(j "$M")" \
++		"$(j "$(link $l device)")" "$(j "$(link $l vlan)")" "$(j "$(link $l username)")" "$(j "$(link $l password)")"
++}
++
++status() {
++	PRIMARY=$(eff_primary); M=$(multi); L=$(links)
++	BACKUP=''
++	for l in $L; do [ "$l" != "$PRIMARY" ] && BACKUP=$l; done
++	PIF=$(iface "$PRIMARY")
++	[ -n "$BACKUP" ] && BIF=$(iface "$BACKUP") || BIF=''
++	if [ "$PRIMARY" = pon ]; then PPORT=$(pon_port); else PPORT=$(eth_port); fi
++	if [ "$BACKUP" = pon ]; then BPORT=$(pon_port); elif [ "$BACKUP" = eth ]; then BPORT=$(eth_port); else BPORT=''; fi
++	# 生效出口按实际默认路由反查（避免守护状态文件在切换瞬间滞后）
++	ACTIVE=''
++	RD=$(ip route show default 2>/dev/null | head -1 | sed 's/.*dev //;s/ .*//')
++	for l in $L; do
++		LL3=$(ifstatus "$(iface $l)" 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)
++		[ "$l" = pon ] && LP=$(pon_port) || LP=$(eth_port)
++		if [ "$RD" = "$LL3" ] || [ "$RD" = "$LP" ]; then ACTIVE=$l; break; fi
++	done
++	[ -n "$ACTIVE" ] || ACTIVE=$(sed -n 's/^active=//p' $STATE 2>/dev/null)
++	[ "$M" = 1 ] || ACTIVE=$PRIMARY
++	[ -n "$ACTIVE" ] || ACTIVE=$RD
++	ROUTE=$(ip route show default 2>/dev/null | head -3 | tr '\n' '|' | sed 's/|$//')
++	[ "$M" = 1 ] && MODE=multi || MODE=single
++	printf '{"enabled":"%s","protect":"%s","multi_wan":"%s","mode":"%s","primary":"%s","primary_iface":"%s","primary_port":"%s","backup":"%s","backup_iface":"%s","backup_port":"%s","eth_device":"%s","active":"%s","route":"%s","interval":"%s","wan_ports":"%s","lan_ports":"%s","fttr_uplink":"%s","links":[' \
++		"$(j "$(cfg main.enabled)")" "$(j "$(cfg main.protect_lan_clients)")" "$M" "$MODE" "$(j "$PRIMARY")" "$(j "$PIF")" "$(j "$PPORT")" \
++		"$(j "$BACKUP")" "$(j "$BIF")" "$(j "$BPORT")" "$(j "$(link eth device)")" "$(j "$ACTIVE")" "$(j "$ROUTE")" \
++		"$(j "$(cfg main.check_interval)")" "$(j "$(wan_ports)")" "$(j "$(lan_ports)")" \
++		"$(j "$PIF ($PPORT)")"
++	n=0
++	for l in $L; do
++		[ "$(link $l enabled)" = 1 ] || continue
++		[ "$l" = eth ] && [ -z "$(eth_port)" ] && continue
++		[ $n = 0 ] || printf ','; n=1
++		link_json "$l"
++	done
++	printf ']}\n'
++}
++
++check() {
++	PRIMARY=$(eff_primary); M=$(multi); L=$(links)
++	BACKUP=''
++	for l in $L; do [ "$l" != "$PRIMARY" ] && BACKUP=$l; done
++	PUP=$(ifstatus "$(iface $PRIMARY)" 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)
++	if [ "$M" = 1 ] && [ -n "$BACKUP" ]; then
++		BUP=$(ifstatus "$(iface $BACKUP)" 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)
++		[ "$PUP" = true ] && A=$PRIMARY || A=$BACKUP
++	else
++		A=$PRIMARY; BUP=''
++	fi
++	printf 'active=%s\nprimary=%s\nprimary_up=%s\nbackup_up=%s\nts=%s\n' "$A" "$PRIMARY" "$PUP" "$BUP" "$(date +%s)" > $STATE
++	printf '%s' "$A"
++}
++
++daemon() {
++	IV=$(cfg main.check_interval); [ -n "$IV" ] || IV=10
++	case "$IV" in ''|*[!0-9]*) IV=10;; esac
++	[ "$IV" -ge 3 ] 2>/dev/null || IV=10
++	check >/dev/null
++	while true; do sleep "$IV"; check >/dev/null; done
++}
++
++# 该 MAC 是否为活跃 LAN 客户端（DHCP 租约或可达 ARP 邻居；STALE 残留不算）
++active_client() {
++	m=$1
++	grep -qi " $m " /tmp/dhcp.leases 2>/dev/null && return 0
++	ip neigh show dev br-lan 2>/dev/null | grep -i " $m " | grep -qE 'REACHABLE|DELAY|PROBE' && return 0
++	return 1
++}
++
++# 保护：不把接有 LAN 客户端（管理电脑）或业务 VLAN 占用的口直接改成 WAN
++guard() {
++	p=$1
++	[ "$(cfg main.protect_lan_clients)" = 0 ] && return 0
++	[ "$p" = none ] && return 0
++	case " $(svc_ports) " in
++		*" $p "*) echo "protected: $p 已被 IPTV/语音业务 VLAN 占用，请先停用对应业务"; return 1;;
++	esac
++	for m in $(bridge fdb show 2>/dev/null | grep "dev $p " | grep -v permanent | awk '{print $1}' | sort -u); do
++		if active_client "$m"; then
++			echo "protected: $p 上接有 LAN 客户端 $m（改作 WAN 会断开管理页面）；如确需改作 WAN 请先关闭「LAN 口保护」"; return 1
++		fi
++	done
++	return 0
++}
++
++case "$1" in
++	apply) apply ;;
++	status) status ;;
++	check) check ;;
++	daemon) daemon ;;
++	ports) echo "mode=$(multi)"; echo "links=$(links)"; echo "wan_port=$(wan_ports)"; echo "lan_ports=$(lan_ports)"; echo "svc_ports=$(svc_ports)" ;;
++	lan-all)
++		# 一键：仅保留光口主线，4 个电口全部恢复为 LAN 口上网
++		uci set "$C.main.multi_wan=0"
++		uci set "$C.main.primary=pon"
++		uci set "$C.link_eth.device=none"
++		uci commit "$C"; apply; /etc/init.d/wan-ha restart >/dev/null 2>&1 ;;
++	switch)
++		case "$2" in
++			pon|eth)
++				[ "$2" = eth ] && [ -z "$(eth_port)" ] && { echo "bad primary: 电口 WAN 未选择网口（none）"; exit 1; }
++				uci set "$C.main.primary=$2"; uci commit "$C"; apply; /etc/init.d/wan-ha restart >/dev/null 2>&1 ;;
++			*) echo "usage: wan-ha switch {pon|eth}"; exit 1;;
++		esac ;;
++	set)
++		K=$2; V=$3
++		case "$K" in
++			main.enabled|main.multi_wan|main.primary|main.check_interval|main.protect_lan_clients|link_pon.*|link_eth.*) ;;
++			*) echo "denied option: $K"; exit 1;;
++		esac
++		case "$K" in
++			main.primary) case "$V" in pon|eth) ;; *) echo "bad primary"; exit 1;; esac ;;
++			*.enabled|main.multi_wan|main.protect_lan_clients) case "$V" in 0|1) ;; *) echo "bad enabled"; exit 1;; esac ;;
++			link_pon.vlan|*.metric) case "$V" in ''|*[!0-9]*) echo "bad number"; exit 1;; esac ;;
++			link_eth.device)
++				case " $PORTS none " in *" $V "*) ;; *) echo "bad port: $V"; exit 1;; esac
++				guard "$V" || exit 1 ;;
++		esac
++		# 单 WAN 且主线为电口时，不允许把电口网口清空（会没有上行）
++		if [ "$K" = link_eth.device ] && [ "$V" = none ] && [ "$(multi)" = 0 ] && [ "$(primary)" = eth ]; then
++			echo "bad port: 单 WAN 且电口为主用时不能设为 none（会失去上行）"; exit 1
++		fi
++		if [ "$K" = main.multi_wan ] && [ "$V" = 0 ] && [ "$(primary)" = eth ] && [ -z "$(eth_port)" ]; then
++			echo "bad mode: 电口为主用但未选择网口"; exit 1
++		fi
++		uci set "$C.$K=$V"; uci commit "$C"; apply ;;
++	*) echo "usage: wan-ha {apply|status|set|switch|daemon|check|ports}"; exit 1;;
++esac
+diff --git a/luci-app-pon/root/usr/share/rpcd/acl.d/luci-app-pon.json b/luci-app-pon/root/usr/share/rpcd/acl.d/luci-app-pon.json
+index 266b953..eab766f 100644
+--- a/luci-app-pon/root/usr/share/rpcd/acl.d/luci-app-pon.json
++++ b/luci-app-pon/root/usr/share/rpcd/acl.d/luci-app-pon.json
+@@ -9,7 +9,10 @@
+ 				"pon",
+ 				"airoha-pon-debug",
+ 				"network",
+-				"dhcp"
++				"dhcp",
++				"fttr",
++				"wan-ha",
++				"services"
+ 			],
+ 			"ubus": {
+ 				"file": [
+@@ -46,6 +49,15 @@
+ 				],
+ 				"/usr/libexec/econet-wan-list": [
+ 					"exec"
++				],
++				"/usr/bin/fttr-ctl *": [
++					"exec"
++				],
++				"/usr/bin/wan-ha *": [
++					"exec"
++				],
++				"/usr/bin/service-ctl *": [
++					"exec"
+ 				]
+ 			}
+ 		},
+@@ -57,7 +69,10 @@
+ 				"pon",
+ 				"airoha-pon-debug",
+ 				"network",
+-				"dhcp"
++				"dhcp",
++				"fttr",
++				"wan-ha",
++				"services"
+ 			],
+ 			"ubus": {
+ 				"file": [
+@@ -83,6 +98,15 @@
+ 				],
+ 				"/usr/libexec/econet-wan-apply": [
+ 					"exec"
++				],
++				"/usr/bin/fttr-ctl *": [
++					"exec"
++				],
++				"/usr/bin/wan-ha *": [
++					"exec"
++				],
++				"/usr/bin/service-ctl *": [
++					"exec"
+ 				]
+ 			}
+ 		}

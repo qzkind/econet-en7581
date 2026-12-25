@@ -549,7 +549,7 @@ diff --git a/target/linux/airoha/image/an7581.mk b/target/linux/airoha/image/an7
 +++ b/target/linux/airoha/image/an7581.mk
 --- a/target/linux/airoha/image/an7581.mk
 +++ b/target/linux/airoha/image/an7581.mk
-@@ -389,6 +389,40 @@
+@@ -389,6 +389,41 @@
  	 fitblk nand-utils ubi-utils $(AIROHA_USB_STORAGE_PACKAGES)
  endef
  TARGET_DEVICES += h3c_hm2004-du
@@ -583,7 +583,8 @@ diff --git a/target/linux/airoha/image/an7581.mk b/target/linux/airoha/image/an7
 +	kmod-usb-core kmod-usb-xhci-mtk kmod-usb3 \
 +	kmod-usb-storage kmod-usb-storage-uas usbutils \
 +	block-mount kmod-fs-ext4 kmod-fs-vfat kmod-fs-exfat \
-+	kmod-nls-utf8
++	kmod-nls-utf8 \
++	ethtool
 +endef
 +TARGET_DEVICES += econet_en7581
 +
