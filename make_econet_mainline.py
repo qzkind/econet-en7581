@@ -90,8 +90,6 @@ device_block = """define Device/econet_en7581
 \tfitblk nand-utils ubi-utils \\
 \tluci luci-ssl luci-compat \\
 \tluci-i18n-base-zh-cn luci-i18n-firewall-zh-cn \\
-\tluci-i18n-status-zh-cn luci-i18n-network-zh-cn \\
-\tluci-i18n-system-zh-cn luci-i18n-opkg-zh-cn \\
 \tluci-app-firewall luci-app-opkg \\
 \tkmod-usb-core kmod-usb-xhci-mtk kmod-usb3 \\
 \tkmod-usb-storage kmod-usb-storage-uas usbutils \\
