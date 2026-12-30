@@ -50,6 +50,15 @@ dts_body = dts_body.replace(
     "reg = <0x00002000 0x00000200>;",
     "reg = <0x001c0400 0x00000200>;")
 
+# Board-level TX_DISABLE (GPIO38, active-high) MUST be declared so the EN7572
+# driver clears it at Soft_Release.  Without it the external 10G-EPON optics
+# stay hardware-disabled and PON cannot register after reboot
+# (tx_bias=0 / tx_path_ready=0 / register_acks=0).  Force-enable it here so
+# the upstream dts patch can never ship with this line commented out again.
+dts_body = dts_body.replace(
+    "/* tx-disable-gpios = <&en7581_pinctrl 38 GPIO_ACTIVE_HIGH>; */",
+    "tx-disable-gpios = <&en7581_pinctrl 38 GPIO_ACTIVE_HIGH>;")
+
 mk_path = "target/linux/airoha/image/an7581.mk"
 mk_old = norm((PONWRT / mk_path).read_text(encoding="utf-8"))
 anchor = "TARGET_DEVICES += h3c_hm2004-du\n"

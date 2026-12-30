@@ -7,7 +7,7 @@ diff --git a/target/linux/airoha/dts/an7581-econet-en7581.dts b/target/linux/air
 new file mode 100644
 --- /dev/null
 +++ b/target/linux/airoha/dts/an7581-econet-en7581.dts
-@@ -0,0 +1,536 @@
+@@ -0,0 +1,547 @@
 +// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +/*
 + * ECONET EN7581 xPON ONU (FTTR main gateway)
@@ -287,7 +287,18 @@ new file mode 100644
 +		 * I2C address 0x50 and tx-disable GPIO38 inherited from HM2004-DU;
 +		 * TODO(verify): confirm by i2cdetect / disassembly. */
 +		reg = <0x50>;
-+		/* tx-disable-gpios = <&en7581_pinctrl 38 GPIO_ACTIVE_HIGH>; */
++		/*
++		 * CRITICAL: GPIO38 is the board-level TX_DISABLE (active-high) of
++		 * the EN7572 optical front-end.  Without this property the EN7572
++		 * driver's devm_gpiod_get_optional("tx-disable") returns NULL, the
++		 * Soft_Release path never clears GPIO38, and the external 10G-EPON
++		 * optics stay hardware-disabled -> tx_bias=0 / tx_path_ready=0 /
++		 * register_acks=0 after every reboot (PON cannot register).
++		 * Verified on ECONET TYFZC1: manually clearing GPIO38 (via pinctrl
++		 * registers) immediately restores tx_path_ready=1 and registration.
++		 * Do NOT comment this line out again.
++		 */
++		tx-disable-gpios = <&en7581_pinctrl 38 GPIO_ACTIVE_HIGH>;
 +		nvmem-cells = <&pon_calibration>;
 +		nvmem-cell-names = "calibration";
 +	};
